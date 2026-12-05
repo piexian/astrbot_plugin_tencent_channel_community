@@ -71,6 +71,7 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
         self._session: aiohttp.ClientSession | None = None
         self._server_info: dict[str, Any] | None = None
         self._tool_cache: list[dict[str, Any]] | None = None
+        self._schema_snapshots: dict[str, tuple[float, str]] = {}
         self._login_task: asyncio.Task | None = None
         self._throttle_lock = asyncio.Lock()
         self._last_call_at = 0.0

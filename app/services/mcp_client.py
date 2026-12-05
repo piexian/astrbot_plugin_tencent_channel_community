@@ -29,7 +29,6 @@ from ..core.constants import (
     PLUGIN_VERSION,
     SKILL_UPDATE_CHECK_URL,
     SKILL_VERSION,
-    UNAVAILABLE_TOOLS,
 )
 from ..core.errors import TencentChannelError
 from ..core.permissions import Access, Caller, tool_access
@@ -91,6 +90,10 @@ class McpClientMixin:
             token = token[7:].strip()
         return token
 
+    def _require_current_account(self, token: str) -> None:
+        if token != self._token():
+            raise TencentChannelError("频道账号已切换，请重新从首页查询。")
+
     async def _post_json(
         self,
         url: str,
@@ -99,7 +102,11 @@ class McpClientMixin:
     ) -> dict[str, Any]:
         session = await self._get_session()
         proxy = str(self._cfg("proxy", "") or "").strip() or None
-        token = self._token()
+        if authorization := (headers or {}).get("Authorization"):
+            token = authorization.removeprefix("Bearer ")
+            self._require_current_account(token)
+        else:
+            token = self._token()
         try:
             started = time.perf_counter()
             logger.debug(
@@ -218,7 +225,7 @@ class McpClientMixin:
             return structured
         return parsed.get("message")
 
-    def _mcp_url(self) -> str:
+    def _mcp_url(self, token: str) -> str:
         """拼接 MCP 端点 URL，并把 Token 作为 query 参数带上。
 
         所有方法的鉴权都依赖 URL query 上的 token；Authorization 头是 tools/call
@@ -229,9 +236,11 @@ class McpClientMixin:
             已附加 token 查询参数的端点 URL。
         """
         endpoint = str(self._cfg("mcp_endpoint") or DEFAULT_MCP_ENDPOINT)
-        return mcp_protocol.build_mcp_url(endpoint, self._token())
+        return mcp_protocol.build_mcp_url(endpoint, token)
 
-    def _mcp_headers(self, *, with_authorization: bool = False) -> dict[str, str]:
+    def _mcp_headers(
+        self, token: str, *, with_authorization: bool = False
+    ) -> dict[str, str]:
         """构造 MCP 请求头。
 
         实测网关对 Authorization 头的要求与方法相关：
@@ -246,7 +255,7 @@ class McpClientMixin:
             请求头字典。
         """
         return mcp_protocol.build_mcp_headers(
-            self._token(), with_authorization=with_authorization
+            token, with_authorization=with_authorization
         )
 
     async def _notify_initialized(self) -> None:
@@ -257,7 +266,10 @@ class McpClientMixin:
         """
         payload = {"jsonrpc": "2.0", "method": "notifications/initialized"}
         try:
-            await self._post_json(self._mcp_url(), payload, self._mcp_headers())
+            token = self._token()
+            await self._post_json(
+                self._mcp_url(token), payload, self._mcp_headers(token)
+            )
         except TencentChannelError as exc:
             logger.debug(
                 f"[{PLUGIN_NAME}] notifications/initialized 发送失败（忽略）：{exc}"
@@ -268,7 +280,7 @@ class McpClientMixin:
         method: str,
         params: dict[str, Any] | None = None,
         *,
-        token_required: bool = False,
+        account_token: str | None = None,
         with_authorization: bool = False,
         expect_tool_result: bool = False,
     ) -> dict[str, Any]:
@@ -277,7 +289,7 @@ class McpClientMixin:
         Args:
             method: JSON-RPC 方法名。
             params: 方法参数。
-            token_required: 是否强制要求已配置 Token。
+            account_token: 工具调用发起时的凭据；省略表示公共元信息请求。
             with_authorization: 是否附加 Authorization 头（仅 tools/call 需要）。
             expect_tool_result: 为 True 时不把 result.isError 当成异常抛出，
                 交由调用方 _extract_tool_result 生成友好错误。
@@ -288,8 +300,8 @@ class McpClientMixin:
         Raises:
             TencentChannelError: 请求失败、网关持续返回瞬时错误或响应格式异常。
         """
-        token = self._token()
-        if token_required and not token:
+        token = self._token() if account_token is None else account_token
+        if account_token == "":
             raise TencentChannelError(
                 "未配置 QQ AI Connect Token。请使用 /txcm token 写入。"
             )
@@ -302,16 +314,18 @@ class McpClientMixin:
         if params is not None:
             payload["params"] = params
 
-        url = self._mcp_url()
-        headers = self._mcp_headers(with_authorization=with_authorization)
+        url = self._mcp_url(token)
+        headers = self._mcp_headers(token, with_authorization=with_authorization)
         last_detail = ""
         for attempt in range(1, MCP_MAX_ATTEMPTS + 1):
             if attempt > 1:
                 await asyncio.sleep(MCP_RETRY_BACKOFF_SECONDS * (attempt - 1))
+            if account_token is not None:
+                self._require_current_account(account_token)
             try:
                 data = await self._post_json(url, payload, headers)
             except TencentChannelError as exc:
-                last_detail = mcp_protocol.redact_token(str(exc), self._token())
+                last_detail = mcp_protocol.redact_token(str(exc), token)
                 if attempt < MCP_MAX_ATTEMPTS and mcp_protocol.is_transient_mcp_failure(
                     last_detail
                 ):
@@ -328,14 +342,14 @@ class McpClientMixin:
                     error.get("message") if isinstance(error, dict) else str(error)
                 )
                 last_detail = mcp_protocol.redact_token(
-                    f"MCP {method} 失败: {message}", self._token()
+                    f"MCP {method} 失败: {message}", token
                 )
                 if attempt < MCP_MAX_ATTEMPTS and mcp_protocol.is_transient_mcp_failure(
                     f"{message} {json.dumps(error, ensure_ascii=False)}"
                 ):
                     logger.warning(
                         f"[{PLUGIN_NAME}] MCP {method} 瞬时失败（第 {attempt} 次），"
-                        f"将重试：{message}"
+                        f"将重试：{last_detail[:200]}"
                     )
                     continue
 
@@ -352,14 +366,14 @@ class McpClientMixin:
                 meta = (result.get("_meta") or {}).get("AdditionalFields") or {}
                 detail = f"{meta.get('retCode')} {meta.get('errMsg')}"
                 last_detail = mcp_protocol.redact_token(
-                    f"MCP {method} 返回错误: {detail}", self._token()
+                    f"MCP {method} 返回错误: {detail}", token
                 )
                 if attempt < MCP_MAX_ATTEMPTS and mcp_protocol.is_transient_mcp_failure(
                     detail
                 ):
                     logger.warning(
                         f"[{PLUGIN_NAME}] MCP {method} 瞬时失败（第 {attempt} 次），"
-                        f"将重试：{detail[:200]}"
+                        f"将重试：{last_detail[:200]}"
                     )
                     continue
                 if not expect_tool_result:
@@ -529,18 +543,15 @@ class McpClientMixin:
         logger.debug(
             f"[txcm] call_mcp_tool: {normalized} args_keys={sorted(arguments)}"
         )
-        if normalized in UNAVAILABLE_TOOLS:
-            raise TencentChannelError(
-                f"{normalized} 是网关幽灵工具（tools/list 可见但调用返回 130001），已被插件禁用。"
-            )
 
+        account_token = self._token()
         await self._throttle()
 
         try:
             response = await self._mcp_request(
                 "tools/call",
                 {"name": normalized, "arguments": arguments},
-                token_required=True,
+                account_token=account_token,
                 with_authorization=True,
                 expect_tool_result=True,
             )
@@ -555,7 +566,7 @@ class McpClientMixin:
             response = await self._mcp_request(
                 "tools/call",
                 {"name": normalized, "arguments": arguments},
-                token_required=True,
+                account_token=account_token,
                 with_authorization=True,
                 expect_tool_result=True,
             )

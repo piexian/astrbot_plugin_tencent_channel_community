@@ -90,8 +90,8 @@ CONFIG_DEFAULTS = {
     "login_poll_payload_json": "{}",
 }
 
-# 网关幽灵工具：tools/list 会列出，但实际调用返回 130001，插件直接拦截。
-UNAVAILABLE_TOOLS = {"vector_search"}
+# 旧工具列表仍引用此集合；可用性由本次网关响应判定。
+UNAVAILABLE_TOOLS: set[str] = set()
 
 ACCOUNT_READ_TOOLS = {
     "get_channel_timeline_feeds",
