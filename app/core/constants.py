@@ -57,6 +57,8 @@ CONFIG_PATHS = {
     "cache_ttl_seconds": ("connection_settings", "cache_ttl_seconds"),
     "enable_write_tools": ("tool_settings", "enable_write_tools"),
     "enable_high_risk_tools": ("tool_settings", "enable_high_risk_tools"),
+    "write_allow_users": ("tool_settings", "write_allow_users"),
+    "write_allow_sessions": ("tool_settings", "write_allow_sessions"),
     "cache_tool_schema": ("tool_settings", "cache_tool_schema"),
     "device_code_request_url": ("login_settings", "device_code_request_url"),
     "device_token_poll_url": ("login_settings", "device_token_poll_url"),
@@ -75,6 +77,8 @@ CONFIG_DEFAULTS = {
     "skill_localize_provider": "",
     "enable_write_tools": False,
     "enable_high_risk_tools": False,
+    "write_allow_users": [],
+    "write_allow_sessions": [],
     "cache_tool_schema": True,
     "min_request_interval_ms": 400,
     "cache_ttl_seconds": 300,
@@ -88,6 +92,35 @@ CONFIG_DEFAULTS = {
 
 # 网关幽灵工具：tools/list 会列出，但实际调用返回 130001，插件直接拦截。
 UNAVAILABLE_TOOLS = {"vector_search"}
+
+ACCOUNT_READ_TOOLS = {
+    "get_channel_timeline_feeds",
+    "get_feed_comments",
+    "get_feed_detail",
+    "get_guild_channel_list",
+    "get_guild_feeds",
+    "get_guild_info",
+    "get_guild_member_list",
+    "get_join_guild_setting",
+    "get_my_join_guild_info",
+    "get_next_page_replies",
+    "get_search_guild_feed",
+    "get_share_info",
+    "get_share_url",
+    "get_user_info",
+    "guild_member_search",
+    "search_guild_content",
+    "vector_search",
+}
+
+PRIVATE_READ_TOOLS = {
+    "get_interact_notice",
+    "get_notice_list",
+    "query_guild_channel_msg",
+    "query_normal_dm_list",
+    "query_user_guild_digest",
+}
+
 # 高风险操作：默认关闭，需要显式开启 enable_high_risk_tools（这些集合里的工具同时也在写操作集合中）。
 HIGH_RISK_TOOLS = {
     "del_feed",
@@ -101,6 +134,7 @@ HIGH_RISK_TOOLS = {
 WRITE_TOOLS = {
     "alter_feed",
     "apply_media_upload",
+    "apply_media_upload_status_sync",
     "batch_essence",
     "change_role_member",
     "create_channel",

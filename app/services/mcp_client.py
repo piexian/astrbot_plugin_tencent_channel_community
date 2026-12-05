@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from copy import deepcopy
 from typing import Any
 
 import aiohttp
@@ -24,15 +25,14 @@ from astrbot.api import logger
 
 from ..core.constants import (
     DEFAULT_MCP_ENDPOINT,
-    HIGH_RISK_TOOLS,
     PLUGIN_NAME,
     PLUGIN_VERSION,
     SKILL_UPDATE_CHECK_URL,
     SKILL_VERSION,
     UNAVAILABLE_TOOLS,
-    WRITE_TOOLS,
 )
 from ..core.errors import TencentChannelError
+from ..core.permissions import Access, Caller, tool_access
 from ..utils import mcp_protocol
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -161,13 +161,14 @@ class McpClientMixin:
         except (TypeError, ValueError):
             return 300.0
 
-    def _cache_get(self, key: str) -> Any:
+    def _cache_get(self, key: str, *, caller: Caller) -> Any:
         """读缓存；过期或**空结果**都视为未命中。
 
         空结果（`[]` / `{}`）不参与缓存，否则一次偶发的空响应会把频道列表
         或版块列表固定成"没有数据"整整一个 TTL（默认 300 秒），
         导致 5 个语义化工具全部不可用。
         """
+        caller.require(Access.ACCOUNT_READ, self._cfg)
         if self._cache_ttl() <= 0:
             return None
         entry = self._data_cache.get(key)
@@ -181,10 +182,14 @@ class McpClientMixin:
             return None
         return value
 
-    def _cache_set(self, key: str, value: Any) -> None:
-        """写缓存（TTL 为 0 时跳过）。"""
-        if self._cache_ttl() > 0:
-            self._data_cache[key] = (time.monotonic(), value)
+    def _cache_set(
+        self, key: str, value: Any, *, account_cache: dict[str, tuple[float, Any]]
+    ) -> None:
+        """只向发起读取时的账号缓存写入非空结果。"""
+        if account_cache is not self._data_cache:
+            raise TencentChannelError("频道账号已切换，请重新查询。")
+        if value and self._cache_ttl() > 0:
+            account_cache[key] = (time.monotonic(), value)
 
     async def _throttle(self) -> None:
         """串行化并发调用并保证最小请求间隔。
@@ -499,15 +504,14 @@ class McpClientMixin:
         tool_name: str,
         arguments: dict[str, Any] | None = None,
         *,
-        bypass_risk_gate: bool = False,
+        caller: Caller = Caller(),
     ) -> dict[str, Any]:
         """调用一个 MCP tool（插件内所有上游能力的唯一出口）。
 
         Args:
             tool_name: MCP 工具名，支持下划线或连字符。
             arguments: 传给 tools/call 的 arguments。
-            bypass_risk_gate: 跳过写操作/高风险操作闸门。仅供插件内部的只读调用使用，
-                新增调用不要在写操作上打开它。
+            caller: 从本次宿主输入取得的调用者身份。
 
         Returns:
             _extract_tool_result 解析后的结果。
@@ -520,9 +524,10 @@ class McpClientMixin:
             raise TencentChannelError("工具名不能为空。")
         if not isinstance(arguments, dict):
             raise TencentChannelError("arguments 必须是 JSON object。")
+        arguments = deepcopy(arguments)
+        caller.require(tool_access(normalized, arguments), self._cfg)
         logger.debug(
-            f"[txcm] call_mcp_tool: {normalized} bypass={bypass_risk_gate} "
-            f"args_keys={sorted((arguments or {}).keys())}"
+            f"[txcm] call_mcp_tool: {normalized} args_keys={sorted(arguments)}"
         )
         if normalized in UNAVAILABLE_TOOLS:
             raise TencentChannelError(
@@ -531,29 +536,6 @@ class McpClientMixin:
 
         await self._throttle()
 
-        if not bypass_risk_gate:
-            if normalized in HIGH_RISK_TOOLS and not self._cfg(
-                "enable_high_risk_tools"
-            ):
-                raise TencentChannelError(
-                    f"{normalized} 属于高风险操作，请在插件配置中启用高风险工具后再调用。"
-                )
-            if normalized in WRITE_TOOLS and not self._cfg("enable_write_tools"):
-                raise TencentChannelError(
-                    f"{normalized} 属于写操作，请在插件配置中启用写操作工具后再调用。"
-                )
-            if normalized in {"do_comment", "do_reply"}:
-                # 删除类（type=0/2）按高风险判定，发表类（type=1）只走写开关
-                type_key = "commentType" if normalized == "do_comment" else "replyType"
-                try:
-                    action_type = int(arguments.get(type_key))
-                except (TypeError, ValueError):
-                    action_type = 1
-                if action_type in (0, 2) and not self._cfg("enable_high_risk_tools"):
-                    raise TencentChannelError(
-                        f"{normalized} 的 {type_key}=0/2 是删除操作，属高风险；"
-                        "请开启 enable_high_risk_tools 后重试。"
-                    )
         try:
             response = await self._mcp_request(
                 "tools/call",
