@@ -11,6 +11,14 @@
 - AstrBot 插件市场搜索「腾讯频道社区管理工具」；或从链接安装：
   `https://github.com/piexian/astrbot_plugin_tencent_channel_community`
 
+### 旧版技能迁移
+
+如果在 v0.5.1 或更早版本运行过 `/txcm skill_update`，生成的 `SKILL.md` 和 `references/` 位于插件安装目录的 `skills/tencent-channel-community/`。要保留生成版，请在升级前将整个目录复制到安装目录之外的新备份目录。通过 AstrBot 更新插件时，安装目录会被新版文件替换，旧生成版不会自动迁移。
+
+如果是手动在原 Git 目录中拉取更新，本地修改过的 Skill 可能仍被索引。备份后，用新版发布包中的 `skills/tencent-channel-community/` 整体替换安装目录中的同名目录，再重载插件。
+
+v0.5.2 生成的副本保存在 `data/plugin_data/astrbot_plugin_tencent_channel_community/skills/tencent-channel-community/`，升级不会改动它。手动导入到 `data/skills/tencent-channel-community/` 的同名本地 Skill 也会保留；如果它已启用，AstrBot 会优先使用它。要切回内置版，可将本地副本移到 `data/skills/` 之外。
+
 ## 快速开始
 
 由 AstrBot 管理员扫码绑定腾讯频道账号：
