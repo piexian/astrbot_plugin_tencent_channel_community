@@ -13,11 +13,7 @@ DEFAULT_AUTH_BASE_URL = (
 DEFAULT_DEVICE_CODE_REQUEST_URL = f"{DEFAULT_AUTH_BASE_URL}/RequestDeviceCode"
 DEFAULT_DEVICE_TOKEN_POLL_URL = f"{DEFAULT_AUTH_BASE_URL}/PollDeviceToken"
 
-# 官方 Skill/CLI 更新检测端点（ENDPOINT_GUIDE 与 _check_skill_update 共用同一份）。
-SKILL_UPDATE_CHECK_URL = "https://connect.qq.com/skills/tencent-channel-community.zip"
-
-# 官方 tencent-channel-community Skill 版本，来源为 SKILL.md frontmatter version。
-# 升级官方 Skill 后需手动同步此处，否则 /txcm status 的版本比对结果会失真。
+# 内置 Skill 对应的腾讯官方版本，与 SKILL.md 的 frontmatter 保持一致。
 SKILL_VERSION = "1.1.5"
 
 REQUEST_DEVICE_CODE_OIDB = {"uint32_command": "0x995b", "uint32_service_type": "1"}
@@ -30,7 +26,6 @@ CONFIG_PATHS = {
     "mcp_endpoint": ("connection_settings", "mcp_endpoint"),
     "request_timeout_seconds": ("connection_settings", "request_timeout_seconds"),
     "proxy": ("connection_settings", "proxy"),
-    "skill_localize_provider": ("tool_settings", "skill_localize_provider"),
     "min_request_interval_ms": ("connection_settings", "min_request_interval_ms"),
     "enable_write_tools": ("tool_settings", "enable_write_tools"),
     "enable_high_risk_tools": ("tool_settings", "enable_high_risk_tools"),
@@ -51,7 +46,6 @@ CONFIG_DEFAULTS = {
     "mcp_endpoint": DEFAULT_MCP_ENDPOINT,
     "request_timeout_seconds": 30,
     "proxy": "",
-    "skill_localize_provider": "",
     "enable_write_tools": False,
     "enable_high_risk_tools": False,
     "write_allow_users": [],

@@ -17,7 +17,6 @@
 
 ```text
 /txcm login            # 扫码授权，自动保存 Token
-/txcm status           # 查看网关连接、Token 配置与 Skill 版本
 /txcm list             # 查看绑定账号已加入的频道
 ```
 
@@ -25,7 +24,6 @@
 
 ```text
 /txcm help                                  # 帮助
-/txcm status                                # 状态
 /txcm login | /txcm token <token>           # 授权
 /txcm tools [关键词]                         # MCP 工具列表
 /txcm schema <tool>                         # 工具 schema
@@ -34,7 +32,6 @@
 /txcm ccall <domain.action> <JSON>          # 按 CLI 命令名映射调用，JSON 使用 MCP 入参
 /txcm endpoints [topic]                     # 接口参考
 /txcm guide [topic]                         # 语义工具用法与权限说明
-/txcm skill_update                          # 刷新并本地化官方 Skill
 /txcm list [cursor]                         # 分页列出绑定账号已加入的频道；工具列表用 /txcm tools
 ```
 
@@ -74,7 +71,7 @@
 | 普通写入，如发帖、评论或向指定收件人发送私信 | 管理员或白名单，并开启 `enable_write_tools`。发送私信要指定来源频道、收件人和正文；标记通知已读、给账号本人发通知还要求管理员身份。 |
 | 高风险写入 | 仅管理员，且必须同时开启 `enable_write_tools` 和 `enable_high_risk_tools`。包括删除帖子、评论、回复或版块，踢人、禁言及解禁、退出频道、处理加入申请、从身份组移除成员、授予或撤销频道管理员。批量变更按其中最高风险判断。 |
 
-两个写开关默认关闭。命令和 LLM 工具都按实际请求检查权限；`/txcm token`、`/txcm login` 和 `/txcm skill_update` 仅管理员可用。定时任务和后台唤醒不能写入。
+两个写开关默认关闭。命令和 LLM 工具都按实际请求检查权限；`/txcm token` 和 `/txcm login` 仅管理员可用。定时任务和后台唤醒不能写入。
 
 如果写请求可能已经送达，但遇到超时、断连或回执不明，插件会返回“写入结果待核实”，不自动重发。请先核对频道中的实际结果。
 
@@ -83,8 +80,7 @@
 ## 说明
 
 - **创建频道不同于创建版块。** 插件不提供创建频道、换头像或传输图片和视频文件的完整流程。管理员开启写操作后，可通过聊天指令调用 `create_guild`、`upload_guild_avatar_pre`、`upload_guild_avatar`、`apply_media_upload`、`apply_media_upload_status_sync` 这 5 个原始 MCP 工具；插件不代为上传本地文件。
-- AstrBot 自动索引插件内置的 Skill，对应腾讯官方版本 `1.1.5`。管理员运行 `/txcm skill_update` 时，插件从[腾讯官方 Skill 包](https://connect.qq.com/skills/tencent-channel-community.zip)获取更新，并用 `skill_localize_provider` 指定的模型本地化（留空使用主 LLM）。如果生成内容含有未注册的工具名，插件会保留上一次的本地化结果。
-- 生成的 `SKILL.md` 和 `references/` 保存在 `data/plugin_data/astrbot_plugin_tencent_channel_community/skills/tencent-channel-community/`，不会替换内置 Skill。如需让模型使用生成版，可将该目录压缩为 `tencent-channel-community.zip`，在 AstrBot 的「插件 → 技能」页面上传。
+- AstrBot 自动索引插件内置的 Skill。指南随插件版本更新，当前对应[腾讯官方 Skill](https://connect.qq.com/skills/tencent-channel-community.zip) `1.1.5`。
 - 版本历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 测试
@@ -114,14 +110,14 @@ astrbot_plugin_tencent_channel_community/
 ├── app/
 │   ├── core/               # 配置、权限与错误类型
 │   ├── models/             # CLI 对照与使用指引
-│   ├── services/           # MCP、登录、Skill 及频道业务读写
+│   ├── services/           # MCP、登录及频道业务读写
 │   └── utils/              # 频道数据解析、返回格式与分页游标
 ├── tools/                  # AstrBot 工具调用适配
 ├── tests/                  # 业务逻辑、宿主接线与技能测试
 └── CHANGELOG.md
 ```
 
-`app/services/semantic_tools.py` 汇总各业务模块的工具声明。`main.py` 按这份目录注册工具，本地化也用它校验生成的技能。
+`app/services/semantic_tools.py` 汇总各业务模块的工具声明，`main.py` 按这份目录注册工具。
 
 ## 支持
 

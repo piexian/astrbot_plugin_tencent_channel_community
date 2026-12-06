@@ -106,13 +106,6 @@
         "description": "缓存工具 schema",
         "hint": "开启后 tools/list 结果会在插件运行期间缓存",
         "default": true
-      },
-      "skill_localize_provider": {
-        "type": "string",
-        "description": "Skill 本地化模型供应商",
-        "hint": "/txcm skill_update 时调用该供应商把官方 Skill 改写为插件本地版；留空使用主 LLM",
-        "default": "",
-        "_special": "select_provider"
       }
     }
   },

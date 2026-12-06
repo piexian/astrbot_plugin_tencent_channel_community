@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-
 from ..utils.tool_result import error
 from . import account_reads, communication_writes, feed_reads, feed_writes, guild_writes
 
@@ -41,13 +39,6 @@ for name, write_spec in communication_writes.SPECS.items():
             },
         },
     }
-
-
-def catalog_rows() -> list[str]:
-    return [
-        json.dumps({"name": name, **spec}, ensure_ascii=False, separators=(",", ":"))
-        for name, spec in SPECS.items()
-    ]
 
 
 async def dispatch(plugin, caller, name: str, arguments: dict) -> dict:
