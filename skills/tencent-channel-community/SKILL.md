@@ -14,7 +14,7 @@ version: 1.1.5
 |---|---|
 | `txcm_guild` | `action=list` 列出已加入的频道；`info`、`channels`、`join_setting` 需要 `guild`。 |
 | `txcm_members` | `action=list` 在 `guild` 内列成员；`search` 加 `keyword` 查 Tiny ID；`info` 可指定 `guild` 和 `tiny_id`，省略 `tiny_id` 查绑定账号。 |
-| `txcm_search` | `query` 是关键词。`scope=feeds` 需要 `guild`，可限 `channel`；`global` 可选 `kind=all/guild/feed/author`；`semantic` 查 `kind=guild/feed`。只有实际返回 130001 时才提示本次语义搜索不可用。 |
+| `txcm_search` | `scope=feeds` 在频道内搜帖，`scope=ask` 按问题检索帖子和评论；两者都需 `guild`、`query`，可用 `channel` 限定版块。`global` 可选 `kind=all/guild/feed/author`；`semantic` 查 `kind=guild/feed`。只有实际返回 130001 时才提示本次语义搜索不可用。 |
 | `txcm_feeds` | 传 `guild` 看主页，默认 `order=hot`；加 `channel` 看版块，默认 `latest`，也可选 `replied`。以返回的 `order` 为准。 |
 | `txcm_feed` | `action=detail/comments/replies` 都需要 `feed_id`。读回复还需要 `comment_id`；看完预览后，把该评论的 `reply_cursor` 作为 `cursor`。 |
 | `txcm_share` | `action=guild` 传 `guild`；`feed` 传 `feed_id`；`resolve` 传 `url`，只解析 pd.qq.com 链接。原帖缺分享信息时不拼造链接。 |
@@ -31,7 +31,9 @@ version: 1.1.5
 | `txcm_message` | `action=sessions` 列私信会话；`history` 用会话的 `guild_id`、`channel_id` 和序号字符串 `begin_seq`、`end_seq`。`send` 需发件人所在的 `source_guild_id`、收件人 `peer_tiny_id` 和 `text`；`notify_self` 只需 `text`。 |
 | `txcm_introspect` | `kind=status/tools/schema/cli/map/endpoints` 查公共元信息。`schema` 用网关 `tool_name`，`map` 用 CLI `command`；查询结果是协议资料，不是新的 AstrBot 工具。 |
 
-例如，在已加入的读书会找活动，用 `txcm_search {"scope":"feeds","guild":"name:读书会","query":"活动"}`。拿到帖子 ID 后，用 `txcm_feed` 读详情或评论。分页时把返回的 `next` 原样传作同一查询的 `cursor`；`total=null` 表示总数未知。
+频道内组合问答示例：`txcm_search {"scope":"ask","guild":"name:读书会","query":"活动在哪里签到？","limit":3}`。工具从搜索首页按相关度选帖（`limit` 默认 5，最多 8），再从每帖前 20 条评论中按相关度选出最多 5 条。`items` 返回帖子及其入选评论，不分页，不传 `cursor`。回答时注明材料出处。
+
+对于支持分页的查询，把 `next` 原样传作同一查询的 `cursor`；`total=null` 表示总数未知。
 
 ## 谁可以调用
 
@@ -40,8 +42,8 @@ version: 1.1.5
 - 删帖、删版块、删评论或回复（含自删）、退出频道、处理申请、踢人、禁言或解禁、从身份组移除成员，以及授予或撤销频道管理员，都需要管理员同时开启 `enable_write_tools` 和 `enable_high_risk_tools`。批量角色变更按整批最高风险判断。
 - 先看 `ok` 和 `error`。写入返回 `outcome=unknown` 时，先核对目标的实际状态，不要自动重发或报告成功。
 
-## 迁移参考
+## 协议参考
 
-旧工具 `txcm_ask_channel` 用 `guild` 和 `question` 进行频道内组合问答：搜帖后按相关度选帖，再读取并排序评论，返回带作者和时间的回答素材。`txcm_call_tool` 和 `txcm_call_cli_command` 是仅管理员可用的原始 LLM 入口，仍执行目标动作的权限检查。新工具未出现在会话中时，请管理员在宿主检查新名称的启用状态和权限。
+用户可以通过 `/txcm call` 或 `/txcm ccall` 聊天指令调用原始协议，权限取决于目标操作和参数。模型只使用上表中的语义工具。
 
 [帖子](references/feed-reference.md)、[频道](references/manage-guild.md)、[成员](references/manage-member.md)、[通知](references/notification-reference.md)四份文档仅是腾讯官方 CLI 协议资料，不能作为 AstrBot 调用步骤。插件不运行 CLI 订阅、通知编号、后台守护进程或本地图片上传流程。

@@ -346,7 +346,7 @@ def test_extract_guilds_from_real_envelope():
     assert guilds[0]["uint64GuildId"] == 1
 
 
-def test_extract_channels_and_feeds_and_comments():
+def test_extract_channels_from_real_envelope():
     channels = cd.extract_channels(
         {
             "guildInfoList": [
@@ -355,28 +355,6 @@ def test_extract_channels_and_feeds_and_comments():
         }
     )
     assert [c["channelId"] for c in channels] == ["1"]
-
-    feeds = cd.extract_feeds(
-        {
-            "feeds": [
-                {
-                    "id": "f1",
-                    "createTime": 1,
-                    "contents": [{"type": 1, "textContent": {"text": "hi"}}],
-                },
-                {"not_a_feed": True},
-            ]
-        }
-    )
-    assert [f["id"] for f in feeds] == ["f1"]
-
-    comments = cd.extract_comments(
-        {"vecComment": [{"postUser": {"nick": "a"}, "content": "x"}]}
-    )
-    assert len(comments) == 1
-
-    assert cd.extract_comments({"vecComment": []}) == []
-    assert cd.extract_comments({"other": 1}) == []
 
 
 # ---- 相关度 ----------------------------------------------------------------- #

@@ -309,6 +309,273 @@ def test_search_paginates_oversized_server_page_without_losing_rows(wire):
     assert "变动" in wire.run("txcm_search", **args, cursor=first["next"])["error"]
 
 
+@pytest.fixture
+def ask_http(wire, monkeypatch):
+    """保留实际 MCP 客户端，只在 HTTP 会话边界返回离线响应。"""
+    monkeypatch.delattr(wire.plugin, "_post_json")
+
+    @asynccontextmanager
+    async def post_request(url, **request):
+        async def text():
+            data = await wire.transport(url, request["json"], request["headers"])
+            return json.dumps(data)
+
+        yield SimpleNamespace(status=200, text=text)
+
+    async def get_session():
+        return SimpleNamespace(post=post_request)
+
+    monkeypatch.setattr(wire.plugin, "_get_session", get_session)
+    return wire
+
+
+@pytest.mark.parametrize("limit, count", [(1, 1), (None, 5), (30, 8)])
+def test_ask_ranks_before_post_and_comment_limits(ask_http, limit, count):
+    wire = ask_http
+    query = "自习室 位置"
+    posts = [post(str(i)) for i in range(9)]
+    posts[7]["title"] = "自习室"
+    posts[8]["title"] = "位置"
+    posts[8]["contents"][0]["textContent"]["text"] = "自习室"
+    wire.routes["get_search_guild_feed"] = {
+        "unionResult": {
+            "guildFeeds": [{"originFeed": p} for p in posts],
+            "feedTotal": "90",
+            "feedCookie": "unused-search-page",
+        }
+    }
+    comments = [comment(str(i)) for i in range(20)]
+    comments[18]["content"] = {"text": "自习室"}
+    comments[19]["content"] = {"text": "自习室位置在二楼"}
+    wire.routes["get_feed_comments"] = {
+        "vecComment": [*comments, {"content": {"text": "窗口外的自习室位置"}}],
+        "attchInfo": "unused-comment-page",
+    }
+
+    args = {} if limit is None else {"limit": limit}
+    answer = wire.run(
+        "txcm_search", scope="ask", guild="显示号", channel="讨论", query=query, **args
+    )
+    assert answer["ok"] and answer["next"] is None and answer["total"] == 90
+    assert "首页" in answer["note"] and "全文" in answer["note"]
+    expected = ["8", "7", "0", "1", "2", "3", "4", "5"][:count]
+    assert [item["feed_id"] for item in answer["items"]] == expected
+    for item in answer["items"]:
+        assert (item["guild_id"], item["channel_id"]) == ("101", "202")
+        assert (item["author"], item["author_id"]) == ("作者", "42")
+        assert item["create_time"] == 123
+        ids = [c["comment_id"] for c in item["comments"]]
+        assert ids == ["19", "18", "0", "1", "2"]
+        best = item["comments"][0]
+        assert best["content"] == "自习室位置在二楼"
+        assert (best["author"], best["author_id"]) == ("评论者", "51")
+        assert best["create_time"] == 125
+    assert wire.sent("get_search_guild_feed") == [
+        {
+            "guildId": "101",
+            "query": query,
+            "searchType": {"type": 0, "feedType": 1},
+            "cond": {"channelIds": ["202"]},
+            "cookie": "",
+        }
+    ]
+    assert wire.sent("get_feed_comments") == [
+        {
+            "feedId": fid,
+            "channelSign": SIGN,
+            "pageSize": 20,
+            "rankType": 0,
+            "replyListNum": 1,
+        }
+        for fid in expected
+    ]
+    assert not wire.sent("get_feed_detail") and not wire.sent("get_next_page_replies")
+
+
+def test_ask_only_reads_verified_routes_and_reports_per_post_failures(ask_http):
+    wire = ask_http
+    missing = {"id": "missing", "title": "待确认版块", "guildId": "101"}
+    wire.routes["get_search_guild_feed"] = {
+        "guildFeeds": [
+            missing,
+            {"id": "recovered"},
+            {"id": "wrong-detail"},
+            {"id": "foreign-guild", "guildId": "909", "title": "其他频道"},
+            {"id": "foreign-channel", "channelId": "909", "title": "其他版块"},
+            {"id": "moved", "channelId": "202"},
+            post("unreadable"),
+            post("last"),
+        ]
+    }
+    details = {
+        "missing": missing,
+        "recovered": post("recovered"),
+        "wrong-detail": post("another"),
+        "moved": {"id": "moved", "guildId": "909", "channelId": "202"},
+    }
+    wire.routes["get_feed_detail"] = lambda req: {"feed": details[req["feedId"]]}
+    wire.routes["get_feed_comments"] = lambda req: (
+        {"retCode": 7, "errMsg": "评论不可用"}
+        if req["feedId"] == "unreadable"
+        else {"vecComment": [comment("readable")]}
+    )
+    answer = wire.run(
+        "txcm_search", scope="ask", guild="101", channel="202", query="主题", limit=8
+    )
+    assert answer["ok"] and answer["next"] is None
+    items = {item["feed_id"]: item for item in answer["items"]}
+    for fid, reason in {
+        "missing": "路由",
+        "wrong-detail": "ID 匹配",
+        "foreign-guild": "不一致",
+        "foreign-channel": "不一致",
+        "moved": "不一致",
+        "unreadable": "评论不可用",
+    }.items():
+        assert items[fid]["comments"] == [] and reason in items[fid]["comments_error"]
+    assert items["missing"]["channel_id"] == ""
+    assert items["missing"]["title"] == "待确认版块"
+    for fid in ("foreign-guild", "foreign-channel", "moved"):
+        assert "title" not in items[fid] and "content" not in items[fid]
+    for fid in ("recovered", "last"):
+        assert items[fid]["comments"][0]["comment_id"] == "readable"
+    assert wire.sent("get_feed_detail") == [{"feedId": fid} for fid in details]
+    reads = wire.sent("get_feed_comments")
+    assert [req["feedId"] for req in reads] == ["recovered", "unreadable", "last"]
+    assert all(req["channelSign"] == SIGN for req in reads)
+
+
+def test_ask_empty_page_and_invalid_scope_arguments(ask_http):
+    wire = ask_http
+    args = {"scope": "ask", "query": "主题", "guild": "101"}
+    for extra in (
+        {"cursor": "x"},
+        {"cursor": ""},
+        {"kind": "guild"},
+        {"kind": "all"},
+        {"guild": ""},
+        {"query": " "},
+    ):
+        denied = wire.run("txcm_search", **{**args, **extra})
+        assert denied == result.error(denied["error"])
+    wire.plugin._set_cfg("write_allow_users", [])
+    assert "白名单" in wire.run("txcm_search", **args)["error"]
+    assert wire.calls == []
+    wire.plugin._set_cfg("write_allow_users", [CALLER.sender_id])
+    wire.routes["get_search_guild_feed"] = {
+        "unionResult": {"guildFeeds": [], "feedTotal": 0}
+    }
+    empty = wire.run("txcm_search", **args, kind="feed")
+    assert empty["ok"] and empty["items"] == []
+    assert empty["total"] == 0 and empty["next"] is None
+    assert [name for name, _ in wire.calls] == [
+        "get_my_join_guild_info",
+        "get_search_guild_feed",
+    ]
+    assert "cond" not in wire.sent("get_search_guild_feed")[0]
+
+
+@pytest.mark.parametrize("change", ["account", "revoke"])
+@pytest.mark.parametrize(
+    "stage", ["guild-page", "search", "detail", "last-comment", "failed-comment"]
+)
+def test_ask_discards_material_on_revocation_or_switch(ask_http, change, stage):
+    wire = ask_http
+    private = "不应返回的问答材料"
+    search = {
+        "guildFeeds": [{**post("private-feed"), "title": private}, {"id": "last"}]
+    }
+    comments = {
+        "vecComment": [{**comment("private-comment"), "content": {"text": private}}]
+    }
+    wire.routes["get_search_guild_feed"] = search
+    wire.routes["get_feed_comments"] = comments
+
+    def changed(response):
+        if change == "account":
+            wire.plugin._set_cfg("qq_ai_connect_token", "second-offline-account")
+        else:
+            wire.plugin._set_cfg("write_allow_users", [])
+        return response
+
+    if stage == "guild-page":
+        wire.routes["get_my_join_guild_info"] = lambda req: changed(
+            {"guilds": [], "bytesCookie": "old-account-page"}
+        )
+    elif stage == "search":
+        wire.routes["get_search_guild_feed"] = lambda req: changed(search)
+    elif stage == "detail":
+        wire.routes["get_feed_detail"] = lambda req: changed({"feed": post("last")})
+    else:
+        last = (
+            comments if stage == "last-comment" else {"retCode": 7, "errMsg": private}
+        )
+        wire.routes["get_feed_comments"] = lambda req: (
+            changed(last) if req["feedId"] == "last" else comments
+        )
+
+    failed = wire.run("txcm_search", scope="ask", guild="101", query="问答")
+    assert failed == result.error(failed["error"])
+    assert ("切换" if change == "account" else "白名单") in failed["error"]
+    assert private not in json.dumps(failed, ensure_ascii=False)
+    methods = [
+        "get_my_join_guild_info",
+        "get_search_guild_feed",
+        "get_feed_comments",
+        "get_feed_detail",
+        "get_feed_comments",
+    ]
+    stop = {
+        "guild-page": 1,
+        "search": 2,
+        "detail": 4,
+        "last-comment": 5,
+        "failed-comment": 5,
+    }[stage]
+    assert [name for name, _ in wire.calls] == methods[:stop]
+
+
+@pytest.mark.parametrize("window", ["throttle", "session", "backoff", "rate_limit"])
+def test_ask_rechecks_caller_before_http_post(ask_http, monkeypatch, window):
+    wire = ask_http
+    plugin = wire.plugin
+    wire.routes["get_search_guild_feed"] = {"guildFeeds": [post("private")]}
+    transient = {"jsonrpc": "2.0", "error": {"message": "timeout"}}
+    limited = {
+        "jsonrpc": "2.0",
+        "result": {
+            "isError": True,
+            "content": [{"type": "text", "text": "code(0):153"}],
+        },
+    }
+    retry = window in ("rate_limit", "backoff")
+    wire.routes["get_feed_comments"] = lambda req: (
+        (limited if window == "rate_limit" else transient)
+        if retry and len(wire.sent("get_feed_comments")) == 1
+        else {"vecComment": [comment("private-comment")]}
+    )
+    if window == "throttle":
+        plugin._set_cfg("min_request_interval_ms", 60_000)
+
+    session = plugin._get_session
+
+    async def get_session():
+        if window == "session" and wire.sent("get_search_guild_feed"):
+            plugin._set_cfg("write_allow_users", [])
+        return await session()
+
+    async def sleep(delay):
+        if wire.sent("get_search_guild_feed"):
+            plugin._set_cfg("write_allow_users", [])
+
+    monkeypatch.setattr(plugin, "_get_session", get_session)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    denied = wire.run("txcm_search", scope="ask", guild="101", query="主题")
+    assert denied == result.error(denied["error"]) and "白名单" in denied["error"]
+    posted = [r["feedId"] for r in wire.sent("get_feed_comments")]
+    assert posted == (["private"] if retry else [])
+
+
 def test_global_search_resumes_with_session_and_rejects_missing_cursor(wire):
     args = {"scope": "global", "kind": "author", "query": "作者"}
     wire.routes["search_guild_content"] = lambda req: {

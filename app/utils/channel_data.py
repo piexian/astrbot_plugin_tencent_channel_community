@@ -918,53 +918,6 @@ def extract_channels(data: Any) -> list[dict[str, Any]]:
     return _collect(data, is_channel)
 
 
-def extract_feeds(data: Any) -> list[dict[str, Any]]:
-    """从帖子流/搜索结果里抽出帖子条目。
-
-    Args:
-        data: 已解析的响应对象。
-
-    Returns:
-        原始帖子字典列表。
-    """
-
-    def is_feed(value: dict[str, Any]) -> bool:
-        keys = {str(key).lower() for key in value}
-        has_id = bool({"id", "feedid", "feed_id"} & keys)
-        has_body = bool({"createtime", "create_time"} & keys) and bool(
-            {"title", "content", "contents", "feedcontent", "share"} & keys
-        )
-        return has_id and has_body
-
-    return _collect(data, is_feed)
-
-
-def extract_comments(data: Any) -> list[dict[str, Any]]:
-    """从评论响应里抽出评论条目（数组字段名是 ``vecComment``）。
-
-    Args:
-        data: 已解析的响应对象。
-
-    Returns:
-        原始评论字典列表。
-    """
-    if isinstance(data, dict):
-        for key in ("vecComment", "vecComments", "commentList", "comments"):
-            value = data.get(key)
-            if isinstance(value, list) and value:
-                return [item for item in value if isinstance(item, dict)]
-
-    def is_comment(value: dict[str, Any]) -> bool:
-        keys = {str(key).lower() for key in value}
-        if {"postuser", "userinfo"} & keys:
-            return True
-        return bool({"content", "richcontents"} & keys) and bool(
-            {"createtime", "commentid", "id"} & keys
-        )
-
-    return _collect(data, is_comment)
-
-
 # --------------------------------------------------------------------------- #
 # 相关度
 # --------------------------------------------------------------------------- #

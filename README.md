@@ -33,14 +33,16 @@
 /txcm cli [关键词] | /txcm map <cli命令>     # CLI 命令映射
 /txcm ccall <domain.action> <JSON>          # 按 CLI 命令名映射调用，JSON 使用 MCP 入参
 /txcm endpoints [topic]                     # 接口参考
-/txcm guide [topic]                         # 插件使用指引与踩坑附录
+/txcm guide [topic]                         # 语义工具用法与权限说明
 /txcm skill_update                          # 刷新并本地化官方 Skill
 /txcm list [cursor]                         # 分页列出绑定账号已加入的频道；工具列表用 /txcm tools
 ```
 
+原始 MCP 操作只通过聊天指令调用：`/txcm call` 接受 MCP 工具名，`/txcm ccall` 接受 CLI 命令名。两者都按目标操作和参数检查权限，不作为 LLM 工具提供。
+
 ## LLM 工具
 
-### v0.5.0 新工具（18 个）
+模型可以使用以下 18 个语义工具：
 
 | 用途 | 工具与动作 |
 |------|------------|
@@ -51,19 +53,11 @@
 | 通知与私信 | `txcm_notice` 查互动通知、系统通知和摘要，标记已读或处理指定申请；`txcm_message` 查私信会话和历史、向单个收件人发私信或向账号本人发通知。 |
 | 元信息 | `txcm_introspect` 按 `kind` 查公共状态、MCP 工具、schema、CLI 命令、映射或端点说明。 |
 
-账号数据分页时，把返回的 `next` 作为 `cursor` 传回。游标绑定腾讯账号、AstrBot 用户、会话、动作、原查询和目标；继续读某条评论的回复，用该评论的 `reply_cursor`。长 schema 按首次取得的快照分段返回，保持 `tool_name` 不变并依次拼接 `fragment`；快照失效后从首页重查。
+频道内组合问答示例：`txcm_search(scope="ask", guild="name:读书会", query="活动在哪里签到？", limit=3)`，可用 `channel` 限定版块。工具从搜索首页按相关度选帖（`limit` 默认 5，最多 8），再从每帖前 20 条评论中按相关度选出最多 5 条。`items` 返回帖子及其入选评论，不分页，不传 `cursor`。
 
-### 旧入口（保留 15 个）
+支持分页的账号查询把返回的 `next` 作为同一查询的 `cursor`。游标绑定腾讯账号、AstrBot 用户、会话、动作、原查询和目标；继续读某条评论的回复，用该评论的 `reply_cursor`。长 schema 按首次取得的快照分段返回，保持 `tool_name` 不变并依次拼接 `fragment`；快照失效后从首页重查。
 
-| 旧工具 | 新版用法 |
-|--------|----------|
-| `txcm_status`、`txcm_list_tools`、`txcm_get_tool_schema`、`txcm_list_cli_commands`、`txcm_get_cli_mapping`、`txcm_endpoint_guide` | 相应用途可选 `txcm_introspect`。 |
-| `txcm_list_guilds`、`txcm_guild_channels` | 可用 `txcm_guild` 的 `list`、`channels` 动作。 |
-| `txcm_search_feeds`、`txcm_latest_feeds`、`txcm_read_feed`、`txcm_do_comment` | 分别对应 `txcm_search`、`txcm_feeds`、`txcm_feed`、`txcm_comment`。 |
-| `txcm_ask_channel` | 继续用于组合问答，按相关度排列帖子和评论。 |
-| `txcm_call_tool`、`txcm_call_cli_command` | 管理员可按 MCP 工具名或 CLI 映射调用原始操作，仍须满足目标操作的权限。 |
-
-AstrBot 按工具名保存启停和权限设置，升级不会更改旧工具的设置。新名称没有显式限制时，沿用宿主默认权限。要让新工具沿用旧工具的禁用或仅管理员限制，请在工具管理中为对应的新名称单独设置。调用时仍须同时满足宿主权限和插件规则。
+**升级提示：** 如果人格提示词或自动化使用了旧工具名，请改用上表中的语义工具。升级不会自动改写原有用户配置。AstrBot 按工具名保存启停和权限设置；要沿用禁用或仅管理员等限制，请在工具管理中为新名称单独设置，否则按宿主默认权限执行。
 
 ## 权限与配置
 
@@ -84,12 +78,12 @@ AstrBot 按工具名保存启停和权限设置，升级不会更改旧工具的
 
 如果写请求可能已经送达，但遇到超时、断连或回执不明，插件会返回“写入结果待核实”，不自动重发。请先核对频道中的实际结果。
 
-除了扫码绑定，管理员也可以在 WebUI 填写 `qq_ai_connect_token`。高级端点、登录请求体和 schema 缓存开关在 WebUI 隐藏，升级保留已有配置。
+除了扫码绑定，管理员也可以在 WebUI 填写 `qq_ai_connect_token`。WebUI 隐藏高级端点、登录请求体、schema 缓存开关和旧版数据缓存期限（`cache_ttl_seconds`），保留已保存的值。
 
 ## 说明
 
-- **创建频道不同于创建版块。** 插件暂不提供创建频道、换头像或传输图片和视频文件的完整流程。开启写操作的管理员可单独调用 `create_guild`、`upload_guild_avatar_pre`、`upload_guild_avatar`、`apply_media_upload`、`apply_media_upload_status_sync` 这 5 个原始 MCP 工具；它们只提供网关原语，不代为上传本地文件。
-- 插件内置本地化 Skill，v0.5.0 对应的官方 Skill 版本仍是 `1.1.5`。`/txcm skill_update` 从[腾讯官方 Skill 包](https://connect.qq.com/skills/tencent-channel-community.zip)获取更新并调用模型本地化；`skill_localize_provider` 留空时使用主 LLM，刷新失败保留现有技能。
+- **创建频道不同于创建版块。** 插件不提供创建频道、换头像或传输图片和视频文件的完整流程。管理员开启写操作后，可通过聊天指令调用 `create_guild`、`upload_guild_avatar_pre`、`upload_guild_avatar`、`apply_media_upload`、`apply_media_upload_status_sync` 这 5 个原始 MCP 工具；插件不代为上传本地文件。
+- 内置 Skill 对应的腾讯官方版本为 `1.1.5`。`/txcm skill_update` 从[腾讯官方 Skill 包](https://connect.qq.com/skills/tencent-channel-community.zip)获取更新并调用模型本地化；`skill_localize_provider` 留空时使用主 LLM。如果生成文件含有未注册的工具名，插件会拒绝更新，保留现有技能。
 - 版本历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 测试
@@ -108,26 +102,25 @@ ruff format --check .
 
 ```text
 astrbot_plugin_tencent_channel_community/
-├── main.py                 # 插件类：LLM 工具注册、/txcm 指令、语义化与检索工具
-├── metadata.yaml           # AstrBot 插件元数据（加载器约定，留根）
-├── _conf_schema.json       # WebUI 配置 schema（约定留根）
-├── requirements.txt        # 依赖声明（约定留根）
-├── assets/
-│   └── qq_face_map.json    # 官方表情 id → 名字表（来源见文件内注释）
-├── skills/                 # 内置本地化技能（AstrBot 原生索引，约定留根）
-│   └── tencent-channel-community/
+├── main.py                 # AstrBot 插件入口、工具注册与聊天指令
+├── metadata.yaml           # 插件元数据
+├── _conf_schema.json       # WebUI 配置声明
+├── requirements.txt        # 插件依赖
+├── assets/qq_face_map.json # QQ 表情 ID 与名称对照
+├── skills/tencent-channel-community/
+│   ├── SKILL.md            # 模型使用的语义工具指南
+│   └── references/         # 四份腾讯官方 CLI 协议资料
 ├── app/
 │   ├── core/               # 配置、权限与错误类型
 │   ├── models/             # CLI 对照与使用指引
 │   ├── services/           # MCP、登录、Skill 及频道业务读写
 │   └── utils/              # 频道数据解析、返回格式与分页游标
-├── tools/                  # LLM 工具定义（tencent_channel_tools.py  schema.py）
-├── tests/                  # pytest：纯函数 + 接线回归（conftest.py 在此）
+├── tools/                  # AstrBot 工具调用适配
+├── tests/                  # 业务逻辑、宿主接线与技能测试
 └── CHANGELOG.md
 ```
 
-插件类通过 mixin 组合能力：`mcp_client` / `device_login` 只提供方法，依赖 `main.py`
-插件类的 `_cfg()` / `_set_cfg()` / `_save_config()` 与实例属性（会话、缓存、限速状态）。
+`app/services/semantic_tools.py` 汇总各业务模块的工具声明。`main.py` 按这份目录注册工具，本地化也用它校验生成的技能。
 
 ## 支持
 

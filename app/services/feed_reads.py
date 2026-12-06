@@ -7,8 +7,10 @@ import json
 from urllib.parse import parse_qsl, urlsplit
 
 from ..core.errors import TencentChannelError
+from ..core.permissions import Access
 from ..utils import channel_data as cd
 from ..utils.tool_result import account_scope, error, make_cursor, page, read_cursor
+from .feed_routes import check_discussion_parent, feed_sign
 from .targets import call_read, next_value, resolve_channel_id, resolve_guild_id
 
 
@@ -43,12 +45,12 @@ _PAGING = {
 }
 SPECS = {
     "txcm_search": _spec(
-        "按关键词搜索频道内帖子、全局内容或语义匹配的 ID。",
+        "搜索频道内帖子、全局内容或语义匹配的 ID。ask 从频道搜索首页选取相关帖子和评论作为问答素材。",
         {
-            "scope": _text("搜索范围", "feeds", "global", "semantic"),
-            "query": _text("关键词或语义查询"),
+            "scope": _text("搜索范围", "feeds", "ask", "global", "semantic"),
+            "query": _text("关键词或问题"),
             "kind": _text(
-                "全局搜索的分类；语义搜索支持 guild 或 feed",
+                "全局搜索的分类；语义搜索支持 guild 或 feed；频道内搜索只支持 feed",
                 "all",
                 "guild",
                 "feed",
@@ -56,7 +58,11 @@ SPECS = {
             ),
             "guild": _GUILD,
             "channel": _CHANNEL,
-            **_PAGING,
+            "limit": {
+                **_PAGING["limit"],
+                "description": "每页条数；ask 默认选 5 帖，最多 8 帖",
+            },
+            "cursor": _text("本次搜索返回的 next；ask 只读首页，不接受 cursor"),
         },
         ["scope", "query"],
     ),
@@ -161,14 +167,19 @@ class _AccountPages:
         return {**query, **self.binding}
 
     def check(self):
+        self.caller.require(Access.ACCOUNT_READ, self.plugin._cfg)
         if self.binding != account_scope(self.plugin, self.caller, {}):
-            raise TencentChannelError("频道账号或调用者已变更，请重新从首页查询。")
+            raise TencentChannelError("频道账号已切换或身份已变更，请从首页重新查询。")
+
+    async def call_mcp_tool(self, name, arguments, *, caller):
+        self.check()
+        try:
+            return await self.plugin.call_mcp_tool(name, arguments, caller=caller)
+        finally:
+            self.check()
 
     async def read(self, name, arguments):
-        self.check()
-        data = await call_read(self.plugin, self.caller, name, arguments)
-        self.check()
-        return data
+        return await call_read(self, self.caller, name, arguments)
 
 
 async def _paged(account, fetch, args, scope, *, maximum, default=10):
@@ -208,7 +219,7 @@ async def _paged(account, fetch, args, scope, *, maximum, default=10):
     return {**result, "items": items[start:end], "next": token}
 
 
-def _feed_item(raw, guild="", channel=""):
+def _feed_source(raw):
     if not isinstance(raw, dict):
         raise TencentChannelError("上游帖子条目不是对象。")
     source = raw
@@ -218,6 +229,10 @@ def _feed_item(raw, guild="", channel=""):
         source.get(k) for k in ("feedId", "id", "feed_id")
     ):
         raise TencentChannelError("上游帖子缺少稳定的帖子 ID。")
+    return source
+
+
+def _feed_item(source, guild="", channel=""):
     item = cd.normalize_feed(source)
     item["comment_count"] = _total(
         source, "commentCount", "totalCommentCount", "comment_count"
@@ -288,7 +303,10 @@ async def _feeds(plugin, caller, args):
         if pos:
             req[field] = pos
         data = await account.read(name, req)
-        rows = [_feed_item(row, guild, channel) for row in _rows(data, "feeds")]
+        rows = [
+            _feed_item(_feed_source(row), guild, channel)
+            for row in _rows(data, "feeds")
+        ]
         header = data if isinstance(data, dict) else {}
         return page(
             rows,
@@ -347,19 +365,109 @@ def _global_items(data, kind):
     return items
 
 
+async def _guild_search_page(account, guild, channel, query, pos):
+    req = {
+        "guildId": guild,
+        "query": query,
+        "searchType": {"type": 0, "feedType": 1},
+        "cookie": pos,
+    }
+    if channel:
+        req["cond"] = {"channelIds": [channel]}
+    data = await account.read("get_search_guild_feed", req)
+    union = data.get("unionResult", data) if isinstance(data, dict) else data
+    rows = [_feed_source(raw) for raw in _rows(union, "guildFeeds", "feeds")]
+    header = (
+        {**data, **union} if isinstance(data, dict) and isinstance(union, dict) else {}
+    )
+    return rows, header
+
+
+def _question_route(post, raw, guild, channel):
+    """只合并搜索条目和原帖详情给出的路由；冲突时不展示该帖内容。"""
+    try:
+        sign = feed_sign(raw, required=False)
+        for key, target in (("guildId", guild), ("channelId", channel)):
+            if target and key in sign and sign[key] != target:
+                raise TencentChannelError("帖子路由与指定频道、版块或搜索条目不一致。")
+    except TencentChannelError as exc:
+        return {"feed_id": post["feed_id"], "comments": [], "comments_error": str(exc)}
+    return {
+        **post,
+        "guild_id": sign.get("guildId", post["guild_id"]),
+        "channel_id": sign.get("channelId", post["channel_id"]),
+    }
+
+
+async def _question_item(account, post, guild, channel, query):
+    feed = post["feed_id"]
+    try:
+        if "comments_error" not in post and not (
+            post["guild_id"] and post["channel_id"]
+        ):
+            raw = await get_raw_feed(account, account.caller, feed)
+            post = _question_route(
+                post, raw, post["guild_id"] or guild, post["channel_id"] or channel
+            )
+        if "comments_error" in post:
+            return post
+        if not (post["guild_id"] and post["channel_id"]):
+            raise TencentChannelError("原帖缺少完整的频道和版块路由，无法读取评论。")
+        sign = {"guildId": post["guild_id"], "channelId": post["channel_id"]}
+        data = await _read_comments(account, feed, sign, 0, "", 20)
+        if isinstance(data, dict):
+            check_discussion_parent(data, feed, sign)
+        comments = []
+        for raw in _rows(data, "vecComment", "comments")[:20]:
+            item = _discussion(raw, "comment")
+            check_discussion_parent(raw, feed, sign)
+            comments.append(item)
+        ranked = cd.rank_by_relevance(comments, query, text_keys=("content",))
+        return {**post, "comments": [row["item"] for row in ranked[:5]]}
+    except TencentChannelError as exc:
+        account.check()
+        return {**post, "comments": [], "comments_error": str(exc)}
+
+
+async def _question(account, guild, channel, query, limit):
+    rows, header = await _guild_search_page(account, guild, channel, query, "")
+    posts = [_question_route(_feed_item(raw), raw, guild, channel) for raw in rows]
+    ranked = cd.rank_by_relevance(posts, query, text_keys=("title", "content"))
+    items = [
+        await _question_item(account, row["item"], guild, channel, query)
+        for row in ranked[:limit]
+    ]
+    account.check()
+    return page(
+        items,
+        total=_total(header, "feedTotal", "totalCount"),
+        guild_id=guild,
+        channel_id=channel,
+        query=query,
+        order="relevance",
+        note="只从搜索首页选帖，每帖从前 20 条评论中最多选 5 条。这些素材不是所有搜索命中的全文。",
+    )
+
+
 async def _search(plugin, caller, args):
     mode, query = args["scope"], _need(args, "query")
     kind = args.get("kind", "all" if mode == "global" else "feed")
     if mode == "global" and (args.get("guild") or args.get("channel")):
         raise TencentChannelError("全局搜索不接受频道或版块限制。")
-    if mode == "feeds" and (not args.get("guild") or kind != "feed"):
+    if mode in ("ask", "feeds") and (not args.get("guild") or kind != "feed"):
         raise TencentChannelError("频道内搜索需要 guild，且只搜索帖子。")
+    if mode == "ask" and "cursor" in args:
+        raise TencentChannelError("频道问答只读首页，不接受 cursor 游标。")
     if mode == "semantic" and (
         kind not in ("guild", "feed") or (kind == "guild" and args.get("guild"))
     ):
         raise TencentChannelError("语义搜索可查频道、全局帖子或指定频道内的帖子。")
     account = _AccountPages(plugin, caller)
-    guild, channel = await _route(plugin, caller, args)
+    guild, channel = await _route(account, caller, args)
+    if mode == "ask":
+        return await _question(
+            account, guild, channel, query, min(args.get("limit", 5), 8)
+        )
     order = {"feeds": "latest", "global": "smart", "semantic": "relevance"}[mode]
     scope = {
         "tool": "txcm_search",
@@ -373,27 +481,9 @@ async def _search(plugin, caller, args):
 
     async def fetch(pos, size):
         if mode == "feeds":
-            req = {
-                "guildId": guild,
-                "query": query,
-                "searchType": {"type": 0, "feedType": 1},
-                "cookie": pos,
-            }
-            if channel:
-                req["cond"] = {"channelIds": [channel]}
-            data = await account.read("get_search_guild_feed", req)
-            union = data.get("unionResult", data) if isinstance(data, dict) else data
-            rows = [
-                _feed_item(row, guild, channel)
-                for row in _rows(union, "guildFeeds", "feeds")
-            ]
-            header = (
-                {**data, **union}
-                if isinstance(data, dict) and isinstance(union, dict)
-                else {}
-            )
+            rows, header = await _guild_search_page(account, guild, channel, query, pos)
             return page(
-                rows,
+                [_feed_item(raw, guild, channel) for raw in rows],
                 total=_total(header, "feedTotal", "totalCount"),
                 next=next_value(header, "feedCookie", "cookie"),
                 order="latest",
@@ -495,7 +585,7 @@ def _comment(account, raw, feed, sign):
     return item
 
 
-async def _comment_page(account, feed, sign, order, pos, size):
+async def _read_comments(account, feed, sign, order, pos, size):
     req = {
         "feedId": feed,
         "channelSign": sign,
@@ -508,7 +598,11 @@ async def _comment_page(account, feed, sign, order, pos, size):
         req["attachInfo"] = attach
         if ext is not None:
             req["extInfo"] = ext
-    data = await account.read("get_feed_comments", req)
+    return await account.read("get_feed_comments", req)
+
+
+async def _comment_page(account, feed, sign, order, pos, size):
+    data = await _read_comments(account, feed, sign, order, pos, size)
     comments = [
         _comment(account, raw, feed, sign)
         for raw in _rows(data, "vecComment", "comments")

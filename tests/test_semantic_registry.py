@@ -5,8 +5,9 @@ import base64
 import json
 
 import pytest
+from jsonschema import Draft7Validator
 from test_mcp_wiring import (
-    constants,
+    install_fake_transport,
     main,
     make_instance,
     message_event,
@@ -16,8 +17,8 @@ from test_mcp_wiring import (
 
 
 class Host:
-    def __init__(self):
-        self.plugin = make_instance()
+    def __init__(self, context=None):
+        self.plugin = make_instance(context)
         self.plugin._set_cfg("enable_write_tools", True)
         self.plugin._set_cfg("write_allow_users", ["user"])
         self.plugin._post_json = self.post
@@ -56,28 +57,50 @@ def host():
     return Host()
 
 
-def test_reload_registers_one_complete_schema_per_tool(host):
+@pytest.mark.parametrize("reload_plugin", [False, True], ids=["initial", "reload"])
+def test_manager_and_openai_schema_only_expose_semantic_tools(host, reload_plugin):
+    manager = host.manager
+    if reload_plugin:
+        asyncio.run(host.plugin.terminate())
+        host = Host(host.plugin.context)
+        assert host.manager is manager
+
+    specs = main.semantic_tools.SPECS
+    registered = [tool.name for tool in host.manager.func_list]
+    assert len(registered) == len(set(registered)) == 18
+    assert set(registered) == specs.keys()
+    assert {"txcm_call_tool", "txcm_call_cli_command"}.isdisjoint(registered)
+
+    exposed = host.manager.get_func_desc_openai_style()
+    functions = {tool["function"]["name"]: tool["function"] for tool in exposed}
+    assert len(exposed) == len(functions) == 18
+    assert all(tool["type"] == "function" for tool in exposed)
+    assert functions == {name: {"name": name, **spec} for name, spec in specs.items()}
+    for function in functions.values():
+        schema = function["parameters"]
+        Draft7Validator.check_schema(schema)
+        assert schema["type"] == "object"
+        fields = schema["properties"].keys()
+        assert set(schema.get("required", [])) <= fields
+        assert {
+            "caller",
+            "sender_id",
+            "umo",
+            "is_admin",
+            "permissions",
+            "arguments_json",
+        }.isdisjoint(fields)
+    search = functions["txcm_search"]["parameters"]["properties"]
+    assert "ask" in search["scope"]["enum"]
+
+    host.replies["get_notice_list"] = {"noticeList": [{"noticeId": "N1"}]}
+    notice = host.call("txcm_notice", host.admin, action="system", limit=1)
+    assert notice["ok"] and notice["items"] == [{"noticeId": "N1"}]
+    assert host.calls == [("get_notice_list", {"limit": 1})]
+
+
+def test_mixed_tools_expose_both_action_schemas(host):
     semantic = main.semantic_tools
-    catalog = {
-        json.loads(row)["name"]: json.loads(row) for row in semantic.catalog_rows()
-    }
-    assert len(catalog) == 18 and not (
-        catalog.keys() & set(constants.LEGACY_LLM_TOOL_NAMES)
-    )
-    asyncio.run(host.plugin.initialize())
-    names = [tool.name for tool in host.manager.func_list]
-    assert len(names) == len(set(names)) == 33
-    assert set(names) == catalog.keys() | set(constants.LEGACY_LLM_TOOL_NAMES)
-    for name, row in catalog.items():
-        tool = host.manager.get_func(name)
-        assert (
-            tool.parameters == row["parameters"]
-            and tool.description == row["description"]
-        )
-        assert not (
-            {"caller", "sender_id", "umo", "is_admin", "permissions"}
-            & tool.parameters["properties"].keys()
-        )
     for name in ("txcm_message", "txcm_notice"):
         merged = host.manager.get_func(name)
         sources = [
@@ -179,108 +202,66 @@ def test_list_command_decodes_real_shape_and_continues_local_and_upstream_pages(
     assert "获取频道列表失败" in host.command("list")
 
 
-def test_legacy_schema_and_catalog_overflow_point_to_working_paged_tools(host):
-    small = {"name": "small", "inputSchema": {"type": "object"}}
-    schema = {"type": "object", "description": "中文内容" * 9000}
-    host.plugin._tool_cache = [
-        small,
-        {"name": "long", "inputSchema": schema},
-        *({"name": f"tool-{n}", "description": "工具说明" * 10} for n in range(100)),
-    ]
-    assert host.call("txcm_get_tool_schema", host.member, tool_name="small") == small
-    legacy = host.call("txcm_get_tool_schema", host.member, tool_name="long")
-    assert legacy == json.loads(host.command("schema long"))
-    next_call = legacy["next_call"]
-    assert next_call == {
+def test_schema_command_returns_small_schema_and_executable_large_schema_guide(host):
+    small = {
+        "name": "small_tool",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"keyword": {"type": "string"}},
+            "required": ["keyword"],
+        },
+    }
+    schema = {"type": "object", "description": "中文内容" * 3000}
+    calls = []
+    tools = [small, {"name": "long", "inputSchema": schema}]
+    install_fake_transport(host.plugin, calls, tool_result={"result": {"tools": tools}})
+    assert json.loads(host.command("schema small-tool", host.member)) == small
+    guide = json.loads(host.command("schema long", host.member))["next_call"]
+    assert guide == {
         "name": "txcm_introspect",
         "arguments": {"kind": "schema", "tool_name": "long"},
     }
     chunks = []
-    args = dict(next_call["arguments"])
+    args = dict(guide["arguments"])
     for _ in range(20):
-        part = host.call(next_call["name"], host.member, **args)
+        part = host.call(guide["name"], host.member, **args)
         assert part["ok"]
         chunks.append(part["items"][0]["fragment"])
         if not part["next"]:
             break
         args["cursor"] = part["next"]
-    assert not part["next"] and json.loads("".join(chunks)) == schema
-    for name, kind in (("txcm_list_cli_commands", "cli"), ("txcm_list_tools", "tools")):
-        link = host.call(name, host.member)["next_call"]
-        assert link["arguments"]["kind"] == kind
-        first = host.call(link["name"], host.member, **link["arguments"])
-        assert first["ok"] and first["next"]
-    assert not host.calls
+    assert not part["next"] and len(chunks) > 1
+    assert json.loads("".join(chunks)) == schema
+    assert [method for method, _, _ in calls] == [
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+    ]
 
 
-def test_legacy_question_keeps_post_and_comment_relevance_order(host):
-    host.replies.update(
-        get_my_join_guild_info={
-            "msgRspSortGuilds": [
-                {"uint64GuildId": "10", "msgGuildInfo": {"bytesGuildName": "校内"}}
-            ]
-        },
-        get_search_guild_feed={
-            "unionResult": {
-                "guildFeeds": [
-                    {"id": "unrelated", "createTime": 1, "title": "食堂"},
-                    {"id": "match", "createTime": 2, "title": "自习室位置"},
-                ]
-            }
-        },
-        get_guild_channel_list={
-            "guildInfoList": [{"guildId": "10", "channelList": []}]
-        },
-        get_feed_comments={
-            "vecComment": [
-                {"id": "c1", "content": {"text": "周末"}},
-                {"id": "c2", "content": {"text": "自习室位置在二楼"}},
-            ]
-        },
-    )
-    result = host.call(
-        "txcm_ask_channel", host.member, guild="10", question="自习室位置"
-    )
-    assert [row["feed_id"] for row in result["snippets"]] == ["match", "unrelated"]
-    assert result["snippets"][0]["comments"][0]["content"] == "自习室位置在二楼"
-
-
-@pytest.mark.parametrize(
-    "entry", ["call", "ccall", "llm_raw", "llm_cli", "llm_comment"]
-)
-def test_legacy_writes_keep_confirmed_and_unknown_outcomes(host, entry):
+@pytest.mark.parametrize("entry", ["call", "ccall", "txcm_message"])
+def test_writes_preserve_large_ack_and_distinguish_unknown_from_rejection(host, entry):
     name = "push_group_normal_dm_msg"
-    body = json.dumps(
-        {"sourceGuildId": "100", "peerTinyId": "20", "text": "测试"},
-        separators=(",", ":"),
-    )
-    cli = "manage.push-group-dm-msg"
-    if entry == "call":
-        name, body = "push_qq_msg", json.dumps({"text": "测试"})
-    if entry == "llm_comment":
-        name = "do_comment"
-        host.replies["get_feed_detail"] = {
-            "feeds": [{"id": "post", "createTime": 1, "title": "标题"}]
-        }
+    wire = {"sourceGuildId": "100", "peerTinyId": "20", "text": "测试"}
+    body = json.dumps(wire, separators=(",", ":"))
 
     def invoke():
         if entry == "call":
-            return host.command(f"call {name} {body}")
+            return host.command(f"call {name} {body}", host.member)
         if entry == "ccall":
-            return host.command(f"ccall {cli} {body}")
-        if entry == "llm_raw":
-            return host.call(
-                "txcm_call_tool", host.admin, tool_name=name, arguments_json=body
-            )
-        if entry == "llm_cli":
-            return host.call(
-                "txcm_call_cli_command", host.admin, command=cli, arguments_json=body
-            )
-        return host.call("txcm_do_comment", host.admin, feed_id="post", content="测试")
+            return host.command(f"ccall manage.push-group-dm-msg {body}", host.member)
+        return host.call(
+            entry,
+            host.member,
+            action="send",
+            source_guild_id="100",
+            peer_tiny_id="20",
+            text="测试",
+        )
 
     host.replies[name] = {"code": 0, "data": {"msgId": "ack-1", "blob": "长" * 40_000}}
     confirmed = invoke()
-    if isinstance(confirmed, str):
+    if entry != "txcm_message":
         confirmed = json.loads(confirmed)
     assert confirmed["ok"] and confirmed["outcome"] == "confirmed"
     assert confirmed["items"] == [{"msgId": "ack-1"}] and "勿重发" in confirmed["note"]
@@ -291,19 +272,15 @@ def test_legacy_writes_keep_confirmed_and_unknown_outcomes(host, entry):
 
     host.replies[name] = disconnect
     unknown = invoke()
-    if isinstance(unknown, str):
-        assert unknown.startswith("写入结果待核实") and "调用失败" not in unknown
-    else:
-        assert unknown["ok"] is False and unknown["outcome"] == "unknown"
-        assert "待核实" in unknown["error"]
     host.replies[name] = {"retCode": 153}
     rejected = invoke()
-    if isinstance(rejected, str):
-        assert rejected.startswith("调用失败") and "拒绝" in rejected
+    if entry == "txcm_message":
+        assert not unknown["ok"] and unknown["outcome"] == "unknown"
+        assert "待核实" in unknown["error"]
+        assert not rejected["ok"] and rejected["outcome"] == "rejected"
+        assert "153" in rejected["error"]
     else:
-        assert (
-            not rejected["ok"]
-            and "拒绝" in rejected["error"]
-            and rejected.get("outcome") != "unknown"
-        )
-    assert sum(tool == name for tool, _ in host.calls) == 3
+        assert unknown.startswith("写入结果待核实") and "调用失败" not in unknown
+        assert rejected.startswith("调用失败")
+        assert "拒绝" in rejected and "153" in rejected
+    assert host.calls == [(name, wire)] * 3

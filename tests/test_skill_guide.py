@@ -14,21 +14,18 @@ SKILL_DIR = PACKAGE_DIR / "skills" / "tencent-channel-community"
 guide = import_module(f"{PACKAGE_DIR.name}.app.models.skill_guide")
 semantic = import_module(f"{PACKAGE_DIR.name}.app.services.semantic_tools")
 constants = import_module(f"{PACKAGE_DIR.name}.app.core.constants")
-LEGACY = {"txcm_ask_channel", "txcm_call_tool", "txcm_call_cli_command"}
 
 
 def tool_names(text):
-    return set(re.findall(r"\btxcm_[a-z_]+\b", text))
+    return set(re.findall(r"\btxcm_[\w-]+", text, re.ASCII))
 
 
 def test_skill_groups_all_registered_actions_under_their_semantic_name():
     skill = (SKILL_DIR / "SKILL.md").read_text("utf-8")
-    workflow, migration = skill.split("## 迁移参考")
-    assert tool_names(workflow) == set(semantic.SPECS)
-    assert tool_names(migration) == LEGACY
+    assert tool_names(skill) == set(semantic.SPECS)
     assert f"\nversion: {constants.SKILL_VERSION}\n" in skill.split("---", 2)[1]
 
-    rows = re.findall(r"^\| `(txcm_[a-z_]+)` \| (.*?) \|$", workflow, re.MULTILINE)
+    rows = re.findall(r"^\| `(txcm_[a-z_]+)` \| (.*?) \|$", skill, re.MULTILINE)
     assert len(rows) == len(semantic.SPECS) == 18
     assert {tool for tool, _ in rows} == set(semantic.SPECS)
     for tool, instructions in rows:
@@ -46,20 +43,31 @@ def test_skill_groups_all_registered_actions_under_their_semantic_name():
                 assert set(fields[selector]["enum"]) <= values, tool
 
 
-def test_guide_separates_migration_and_its_examples_match_registered_signatures():
-    migration = guide.skill_guide_text("migration")
-    workflow = guide.skill_guide_text().replace(migration, "")
-    assert tool_names(workflow) == set(semantic.SPECS)
-    assert tool_names(migration) == LEGACY
-    assert guide.skill_guide_text("shortcut") == migration
+def test_readme_and_guide_show_only_current_tools():
+    readme = (PACKAGE_DIR / "README.md").read_text("utf-8")
+    workflow = guide.skill_guide_text()
+    for text in (readme, workflow):
+        assert tool_names(text) == set(semantic.SPECS)
+        assert "/txcm call" in text and "/txcm ccall" in text
+    for topic in ("migration", "shortcut"):
+        assert guide.skill_guide_text(topic) == workflow
+
+
+def test_examples_match_registered_signatures_and_show_channel_qa():
     skill = (SKILL_DIR / "SKILL.md").read_text("utf-8")
+    text = guide.skill_guide_text() + "\n" + skill
     examples = set()
-    text = workflow + "\n" + skill
+    ask_channel_options = set()
     for match in re.finditer(r"\b(txcm_[a-z_]+) (?=\{)", text):
         tool = match.group(1)
         arguments, _ = json.JSONDecoder().raw_decode(text[match.end() :])
         Draft7Validator(semantic.SPECS[tool]["parameters"]).validate(arguments)
         examples.add(tool)
+        if tool == "txcm_search" and arguments["scope"] == "ask":
+            assert {"guild", "query", "limit"} <= arguments.keys()
+            assert "cursor" not in arguments
+            ask_channel_options.add("channel" in arguments)
+    assert ask_channel_options == {False, True}
     assert {"txcm_guild", "txcm_members", "txcm_search", "txcm_introspect"} <= examples
 
 

@@ -9,12 +9,12 @@ from pathlib import Path
 
 import pytest
 from astrbot.api.star import Context
+from jsonschema import Draft7Validator
 
 PACKAGE = Path(__file__).resolve().parents[1].name
 Plugin = import_module(f"{PACKAGE}.main").TencentChannelCommunityPlugin
 writes = import_module(f"{PACKAGE}.app.services.guild_writes")
 Caller = writes.Caller
-validate_schema = import_module(f"{PACKAGE}.tools.schema").validate_tool_schema
 
 ADMIN = Caller("owner", "qq:GroupMessage:10", True, True)
 LISTED = Caller("editor", "qq:GroupMessage:10", False, True)
@@ -131,7 +131,7 @@ def test_model_schemas_expose_semantic_targets_and_structured_choices():
     for spec in writes.SPECS.values():
         assert set(spec) == {"description", "parameters"}
         schema = spec["parameters"]
-        validate_schema(schema)
+        Draft7Validator.check_schema(schema)
         assert set(schema["required"]) == {"action", "guild"}
         text = json.dumps(schema)
         for raw in (

@@ -8,6 +8,9 @@ from ..core.constants import DEFAULT_GUILD_LIST_ARGUMENTS
 from ..core.errors import TencentChannelError
 from .account_pages import uint
 from .feed_reads import get_raw_feed
+from .feed_routes import check_discussion_parent, feed_sign
+from .feed_routes import object_value as _object
+from .feed_routes import unique_value as _one
 from .targets import call_read, next_value, resolve_channel_id, resolve_guild_id
 
 
@@ -15,31 +18,10 @@ def compact(value) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
-def _object(value, label):
-    if not isinstance(value, dict):
-        raise TencentChannelError(f"上游 {label} 不是对象。")
-    return value
-
-
 def _rows(value, label):
     if not isinstance(value, list) or not all(isinstance(row, dict) for row in value):
         raise TencentChannelError(f"上游 {label} 不是对象列表。")
     return value
-
-
-def _one(values, label, *, required=True, numeric=False):
-    found = set()
-    for value in values:
-        if value is None or value == "":
-            continue
-        if numeric:
-            value = uint(value, label)
-        elif not isinstance(value, str) or not value.strip():
-            raise TencentChannelError(f"上游 {label} 不是有效字符串。")
-        found.add(value)
-    if len(found) > 1 or (required and not found):
-        raise TencentChannelError(f"上游缺少唯一的 {label}。")
-    return next(iter(found), None)
 
 
 async def _read(op, name, args):
@@ -94,40 +76,13 @@ async def account_id(op, guild):
     )
 
 
-def _sign(raw, *, required):
-    info = _object(raw.get("channelInfo", {}), "channelInfo")
-    share = _object(raw.get("share", {}), "share")
-    sources = [
-        raw,
-        _object(raw.get("channelSign", {}), "channelSign"),
-        _object(info.get("sign", {}), "sign"),
-    ]
-    for key in ("channelShareInfo", "feedShareInfo"):
-        part = _object(share.get(key, {}), key)
-        sources.append(_object(part.get("channelSign", {}), "channelSign"))
-    sign = {}
-    for field, aliases in (
-        ("guildId", ("guildId", "uint64GuildId", "guild_id")),
-        ("channelId", ("channelId", "channel_id")),
-    ):
-        value = _one(
-            (s.get(k) for s in sources for k in aliases),
-            field,
-            numeric=True,
-            required=required,
-        )
-        if value:
-            sign[field] = value
-    return sign
-
-
 async def original(op, args):
     fid = args["feed_id"]
     raw = await get_raw_feed(op.plugin, op.caller, fid)
     op.check()
     if _one((raw.get("id"), raw.get("feedId")), "feed_id") != fid:
         raise TencentChannelError("原帖 ID 与请求不一致。")
-    sign = _sign(raw, required=True)
+    sign = feed_sign(raw, required=True)
     if "guild" in args and await guild_id(op, args["guild"]) != sign["guildId"]:
         raise TencentChannelError("指定频道与原帖不一致。")
     if (
@@ -154,15 +109,6 @@ def feed_ref(fid, raw, sign):
         "createTime": created,
         "channelInfo": {"sign": sign},
     }
-
-
-def _check_parent(row, feed, sign, comment=None):
-    if ("feedId" in row and row["feedId"] != feed) or (
-        comment is not None and "commentId" in row and row["commentId"] != comment
-    ):
-        raise TencentChannelError("评论或回复的上游归属与指定目标不一致。")
-    if any(value != sign[key] for key, value in _sign(row, required=False).items()):
-        raise TencentChannelError("评论或回复的频道、版块与原帖不一致。")
 
 
 def _match(rows, kind, target):
@@ -201,10 +147,10 @@ async def discussion(op, feed, sign, cid, rid=None):
             "get_feed_comments",
             {**query, "replyListNum": 1, "rankType": 0, **extra},
         )
-        _check_parent(data, feed, sign)
+        check_discussion_parent(data, feed, sign)
         comment = _match(data.get("vecComment", data.get("comments")), "comment", cid)
         if comment is not None:
-            _check_parent(comment, feed, sign)
+            check_discussion_parent(comment, feed, sign)
             break
         pos = next_value(data, "attchInfo", "attachInfo")
         if not pos:
@@ -235,9 +181,9 @@ async def discussion(op, feed, sign, cid, rid=None):
         page = await _read(
             op, "get_next_page_replies", {**query, "commentId": cid, "attachInfo": pos}
         )
-        _check_parent(page, feed, sign, cid)
+        check_discussion_parent(page, feed, sign, cid)
         reply = _match(page.get("replies", page.get("vecReply")), "reply", rid)
-    _check_parent(reply, feed, sign, cid)
+    check_discussion_parent(reply, feed, sign, cid)
     return comment, reply
 
 
