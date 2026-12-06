@@ -21,13 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import aiohttp
-
-try:  # 运行时走 AstrBot 日志；单测环境无 astrbot 时退回标准 logging
-    from astrbot.api import logger
-except ImportError:
-    import logging
-
-    logger = logging.getLogger(__name__)
+from astrbot.api import logger
 
 from ..core.constants import SKILL_UPDATE_CHECK_URL
 

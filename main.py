@@ -9,7 +9,7 @@ import aiohttp
 import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
-from astrbot.api.star import Context, Star
+from astrbot.api.star import Context, Star, StarTools
 from astrbot.core.star.filter.command import GreedyStr
 
 from .app.core.constants import (
@@ -221,25 +221,9 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
             return {key: ENDPOINT_GUIDE[key]}
         return ENDPOINT_GUIDE
 
-    def _skill_cache_dir(self) -> Path | None:
-        """官方 Skill 缓存目录；定位失败时返回 None，仅保留内置踩坑附录。"""
-        try:
-            from astrbot.api.star import StarTools
-
-            return Path(StarTools.get_data_dir(PLUGIN_NAME)) / "skill"
-        except Exception:
-            pass
-        try:
-            from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
-
-            return Path(get_astrbot_plugin_data_path()) / PLUGIN_NAME / "skill"
-        except Exception:
-            return None
-
-    async def _ensure_skill_source(self, *, force: bool = False) -> dict[str, Any]:
-        cache_dir = self._skill_cache_dir()
-        if cache_dir is None:
-            return {"error": "无法定位插件数据目录，官方 Skill 缓存不可用"}
+    async def _ensure_skill_source(
+        self, cache_dir: Path, *, force: bool = False
+    ) -> dict[str, Any]:
         session = await self._get_session()
         proxy = str(self._cfg("proxy", "") or "").strip() or None
         refresh = await skill_source.refresh_skill_cache(
@@ -250,7 +234,12 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
 
     async def _localize_official_skill(self, *, force: bool = False) -> dict[str, Any]:
         """下载官方 Skill 并调用模型本地化；任何失败保留现有技能。"""
-        refresh = await self._ensure_skill_source(force=force)
+        try:
+            data_dir = StarTools.get_data_dir(PLUGIN_NAME)
+        except (OSError, RuntimeError) as exc:
+            return {"error": f"无法定位插件数据目录：{exc}", "stage": "storage"}
+        cache_dir = data_dir / "skill"
+        refresh = await self._ensure_skill_source(cache_dir, force=force)
         if refresh.get("error"):
             return {**refresh, "stage": "download"}
         official_version = str(
@@ -258,16 +247,14 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
         )
         if not official_version:
             return {"error": "无法确定官方 Skill 版本", "stage": "download"}
-        plugin_dir = Path(__file__).resolve().parent
-        current = skill_localize.localized_skill_version(plugin_dir)
+        current = skill_localize.localized_skill_version(data_dir)
         if not force and current == official_version:
             return {
                 "skipped": "本地化技能已是该版本",
                 "localized_version": current,
                 "official_version": official_version,
             }
-        cache_dir = self._skill_cache_dir()
-        files = skill_source.official_files(cache_dir) if cache_dir else {}
+        files = skill_source.official_files(cache_dir)
         if not files.get("SKILL.md"):
             return {"error": "官方缓存缺少 SKILL.md", "stage": "download"}
         provider_id = str(self._cfg("skill_localize_provider", "") or "").strip()
@@ -302,7 +289,10 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
                 "stage": "localize",
                 "official_version": official_version,
             }
-        skill_localize.write_localized_skill(plugin_dir, payload)
+        try:
+            skill_localize.write_localized_skill(data_dir, payload)
+        except OSError as exc:
+            return {"error": f"无法保存本地化 Skill：{exc}", "stage": "storage"}
         logger.debug(f"[txcm] Skill 本地化写盘完成：{sorted(payload)}")
         return {
             "localized_version": official_version,
@@ -667,7 +657,7 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
         self,
         event: AstrMessageEvent,
     ) -> AsyncGenerator[MessageEventResult, None]:
-        """拉取官方 Skill 并调用模型本地化为插件内置技能。"""
+        """将官方 Skill 本地化并保存到插件数据目录。"""
         caller = Caller.from_event(event)
         if not caller.is_admin or not caller.interactive:
             yield event.plain_result("只有交互会话中的 AstrBot 管理员可以刷新 Skill。")
@@ -687,5 +677,6 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
             return
         yield event.plain_result(
             f"Skill 本地化完成：v{result.get('localized_version')}"
-            f"（{', '.join(result.get('files', []))}）"
+            f"（{', '.join(result.get('files', []))}）\n"
+            f"保存位置：data/plugin_data/{PLUGIN_NAME}/{skill_localize.LOCALIZED_SKILL_DIR.as_posix()}/"
         )

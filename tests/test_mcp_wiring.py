@@ -691,7 +691,7 @@ def test_composite_call_keeps_its_caller_and_rechecks_before_write(
         assert sent == ["get_feed_detail", "get_my_join_guild_info", "do_comment"]
 
 
-def test_public_metadata_never_probes_account(gateway, registered, tmp_path):
+def test_public_metadata_never_probes_account(gateway, registered):
     gateway._post_json.side_effect = [
         {"result": {"serverInfo": {"name": "fixture"}}},
         {},
@@ -707,7 +707,6 @@ def test_public_metadata_never_probes_account(gateway, registered, tmp_path):
     gateway._session.head.return_value.__aenter__.return_value.headers = {
         "x-cos-meta-tcc-version": "1.1.5"
     }
-    gateway._skill_cache_dir = lambda: tmp_path
     event = message_event()
     tool = registered.get_func("txcm_introspect")
     reply = asyncio.run(tool.call(run_context(gateway, event), kind="status"))
@@ -867,14 +866,22 @@ def test_admin_commands_reject_member_and_capped_admin(gateway):
 
 
 def test_admin_skill_refresh_uses_download_result(gateway, tmp_path, monkeypatch):
-    cache = tmp_path / "cache"
-    plugin_dir = tmp_path / "plugin"
+    monkeypatch.setenv("ASTRBOT_ROOT", str(tmp_path))
+    data_dir = tmp_path / "data" / "plugin_data" / constants.PLUGIN_NAME
+    cache = data_dir / "skill"
+    plugin_dir = tmp_path / "data" / "plugins" / constants.PLUGIN_NAME
     monkeypatch.setattr(main, "__file__", str(plugin_dir / "main.py"))
-    gateway._skill_cache_dir = lambda: cache
+    relative_dir = pathlib.Path("skills/tencent-channel-community")
+    bundled = plugin_dir / relative_dir / "SKILL.md"
+    bundled.parent.mkdir(parents=True)
+    bundled.write_text("内置技能", encoding="utf-8")
     skill_md = "---\nversion: 1.1.5\n---\n# skill"
+    reference = "references/feed-reference.md"
+    localized = {"SKILL.md": skill_md + " 本地版", reference: "本地化参考"}
     archive = io.BytesIO()
     with zipfile.ZipFile(archive, "w") as zf:
         zf.writestr("tencent-channel-community/SKILL.md", skill_md)
+        zf.writestr(f"tencent-channel-community/{reference}", "官方参考")
     session = MagicMock(closed=False)
     session.head.return_value.__aenter__.return_value.headers = {
         "x-cos-meta-tcc-version": "1.1.5"
@@ -885,9 +892,7 @@ def test_admin_skill_refresh_uses_download_result(gateway, tmp_path, monkeypatch
     gateway._session = session
     provider = SimpleNamespace(
         text_chat=AsyncMock(
-            return_value=SimpleNamespace(
-                completion_text=json.dumps({"SKILL.md": skill_md + " 本地版"})
-            )
+            return_value=SimpleNamespace(completion_text=json.dumps(localized))
         )
     )
     gateway.context.get_using_provider_async = AsyncMock(return_value=provider)
@@ -896,10 +901,19 @@ def test_admin_skill_refresh_uses_download_result(gateway, tmp_path, monkeypatch
     admin = message_event(role="admin")
     result = run_command(gateway, admin, "skill_update")
     assert "本地化完成：v1.1.5" in result
-    assert main.skill_source.official_files(cache)["SKILL.md"] == skill_md
-    output = plugin_dir / "skills" / "tencent-channel-community" / "SKILL.md"
+    assert (data_dir / relative_dir).relative_to(tmp_path).as_posix() in result
+    assert main.skill_source.official_files(cache) == {
+        "SKILL.md": skill_md,
+        reference: "官方参考",
+    }
+    output_dir = data_dir / relative_dir
+    output = output_dir / "SKILL.md"
     installed = output.read_bytes()
-    assert installed == (skill_md + " 本地版").encode("utf-8")
+    assert installed == localized["SKILL.md"].encode("utf-8")
+    assert (output_dir / reference).read_text("utf-8") == localized[reference]
+    assert bundled.read_text("utf-8") == "内置技能"
+    assert not (bundled.parent / "references").exists()
+    assert "skipped" in asyncio.run(gateway._localize_official_skill())
     provider.text_chat.assert_awaited_once()
     (files, version, rows) = build.call_args.args
     assert files["SKILL.md"] == skill_md and version == "1.1.5"
@@ -923,6 +937,22 @@ def test_admin_skill_refresh_uses_download_result(gateway, tmp_path, monkeypatch
     assert "本地化失败（download）" in run_command(gateway, admin, "skill_update")
     assert provider.text_chat.await_count == 2
     assert output.read_bytes() == installed
+    assert (output_dir / reference).read_text("utf-8") == localized[reference]
+
+
+def test_skill_update_stops_if_plugin_data_directory_is_unavailable(
+    gateway, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("ASTRBOT_ROOT", str(tmp_path))
+    plugin_data = tmp_path / "data" / "plugin_data"
+    plugin_data.parent.mkdir()
+    plugin_data.write_text("占用父目录名", encoding="utf-8")
+    gateway._get_session = AsyncMock(side_effect=AssertionError("不应创建网络会话"))
+
+    result = run_command(gateway, message_event(role="admin"), "skill_update")
+
+    assert "本地化失败（storage）" in result and "插件数据目录" in result
+    gateway._get_session.assert_not_awaited()
 
 
 @pytest.mark.parametrize("login", ["token", "device"])
