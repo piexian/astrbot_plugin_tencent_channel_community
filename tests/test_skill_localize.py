@@ -77,16 +77,16 @@ def test_parse_strips_code_fence_and_rejects_missing_skill_md():
 
 
 def test_write_localized_skill_replaces_atomically(tmp_path):
-    plugin_dir = tmp_path
+    data_dir = tmp_path
     first = skill_localize.write_localized_skill(
-        plugin_dir,
+        data_dir,
         {"SKILL.md": SKILL_MD, "references/feed-reference.md": FEED_MD},
     )
     assert (first / "SKILL.md").is_file()
     # 第二次写入收窄文件集合，旧文件不应残留
-    skill_localize.write_localized_skill(plugin_dir, {"SKILL.md": SKILL_MD})
+    skill_localize.write_localized_skill(data_dir, {"SKILL.md": SKILL_MD})
     assert not (first / "references" / "feed-reference.md").exists()
-    assert skill_localize.localized_skill_version(plugin_dir) == "1.1.5"
+    assert skill_localize.localized_skill_version(data_dir) == "1.1.5"
     assert skill_localize.localized_skill_version(tmp_path / "none") is None
 
 

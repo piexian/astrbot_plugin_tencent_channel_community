@@ -1,11 +1,4 @@
-"""把官方 Skill 内容本地化为插件自带的 AstrBot 技能。
-
-AstrBot 会索引插件目录下的 ``skills/<name>/SKILL.md`` 并原生提供给模型，
-因此插件只负责：下载官方 zip（skill_source）→ 调用模型做本地化改写 →
-写入 ``<插件目录>/skills/tencent-channel-community/``。
-
-只有注册的语义工具可用于 AstrBot 操作步骤；官方 CLI 文档提供协议背景。
-"""
+"""将腾讯官方 Skill 本地化并保存到插件数据目录。"""
 
 from __future__ import annotations
 
@@ -15,17 +8,13 @@ import shutil
 from pathlib import Path
 from uuid import uuid4
 
+from astrbot.api import logger
+
 from ..models.skill_guide import SECTIONS
 from . import semantic_tools
 
-try:  # 运行时走 AstrBot 日志；单测环境无 astrbot 时退回标准 logging
-    from astrbot.api import logger
-except ImportError:
-    import logging
-
-    logger = logging.getLogger(__name__)
-
 SKILL_DIR_NAME = "tencent-channel-community"
+LOCALIZED_SKILL_DIR = Path("skills") / SKILL_DIR_NAME
 SKILL_VERSION_KEY = "version"
 
 # 允许写出的相对路径白名单，其余一律丢弃
@@ -129,13 +118,11 @@ def _discard_skill_dir(directory: Path) -> None:
         logger.warning(f"[txcm] 清理技能临时目录 {directory} 失败：{exc}")
 
 
-def write_localized_skill(plugin_dir: Path, payload: dict[str, str]) -> Path:
-    """把本地化结果写入插件自带技能目录（先写临时目录再整体替换）。"""
-    logger.debug(
-        f"[txcm] 写入本地化技能：{sorted(payload)} → {plugin_dir / 'skills' / SKILL_DIR_NAME}"
-    )
-    skill_dir = plugin_dir / "skills" / SKILL_DIR_NAME
-    tmp_dir = plugin_dir / "skills" / f".{SKILL_DIR_NAME}.tmp"
+def write_localized_skill(data_dir: Path, payload: dict[str, str]) -> Path:
+    """在插件数据目录内整体替换本地化技能。"""
+    skill_dir = data_dir / LOCALIZED_SKILL_DIR
+    logger.debug(f"[txcm] 写入本地化技能：{sorted(payload)} → {skill_dir}")
+    tmp_dir = skill_dir.with_name(f".{SKILL_DIR_NAME}.tmp")
     if tmp_dir.exists():
         shutil.rmtree(tmp_dir)
     for rel, content in payload.items():
@@ -162,9 +149,9 @@ def write_localized_skill(plugin_dir: Path, payload: dict[str, str]) -> Path:
 _VERSION_RE = re.compile(r"^version:\s*(\S+)\s*$", re.MULTILINE)
 
 
-def localized_skill_version(plugin_dir: Path) -> str | None:
-    """读取当前已本地化技能的版本号；未生成为 None。"""
-    skill_md = plugin_dir / "skills" / SKILL_DIR_NAME / "SKILL.md"
+def localized_skill_version(data_dir: Path) -> str | None:
+    """读取插件数据目录中的本地化技能版本。"""
+    skill_md = data_dir / LOCALIZED_SKILL_DIR / "SKILL.md"
     try:
         text = skill_md.read_text(encoding="utf-8")
     except OSError:

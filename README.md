@@ -83,7 +83,8 @@
 ## 说明
 
 - **创建频道不同于创建版块。** 插件不提供创建频道、换头像或传输图片和视频文件的完整流程。管理员开启写操作后，可通过聊天指令调用 `create_guild`、`upload_guild_avatar_pre`、`upload_guild_avatar`、`apply_media_upload`、`apply_media_upload_status_sync` 这 5 个原始 MCP 工具；插件不代为上传本地文件。
-- 内置 Skill 对应的腾讯官方版本为 `1.1.5`。`/txcm skill_update` 从[腾讯官方 Skill 包](https://connect.qq.com/skills/tencent-channel-community.zip)获取更新并调用模型本地化；`skill_localize_provider` 留空时使用主 LLM。如果生成文件含有未注册的工具名，插件会拒绝更新，保留现有技能。
+- AstrBot 自动索引插件内置的 Skill，对应腾讯官方版本 `1.1.5`。管理员运行 `/txcm skill_update` 时，插件从[腾讯官方 Skill 包](https://connect.qq.com/skills/tencent-channel-community.zip)获取更新，并用 `skill_localize_provider` 指定的模型本地化（留空使用主 LLM）。如果生成内容含有未注册的工具名，插件会保留上一次的本地化结果。
+- 生成的 `SKILL.md` 和 `references/` 保存在 `data/plugin_data/astrbot_plugin_tencent_channel_community/skills/tencent-channel-community/`，不会替换内置 Skill。如需让模型使用生成版，可将该目录压缩为 `tencent-channel-community.zip`，在 AstrBot 的「插件 → 技能」页面上传。
 - 版本历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 测试
