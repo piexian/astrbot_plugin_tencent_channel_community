@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+import yaml
 
 PLUGIN_DIR = pathlib.Path(__file__).resolve().parents[1]
 if str(PLUGIN_DIR.parent) not in sys.path:
@@ -707,7 +708,9 @@ def test_public_metadata_never_probes_account(gateway, registered):
     reply = asyncio.run(tool.call(run_context(gateway, event), kind="status"))
     status = json.loads(reply)
     assert status["ok"] and status["items"][0]["tool_count"] == 1
-    assert status["items"][0]["skill_version"] == constants.SKILL_VERSION
+    skill_path = PLUGIN_DIR / "skills" / "tencent-channel-community" / "SKILL.md"
+    frontmatter = skill_path.read_text("utf-8").split("\n---\n", 1)[0]
+    assert status["items"][0]["skill_version"] == yaml.safe_load(frontmatter)["version"]
     for key in ("guild_count", "credential_probe", ENDPOINT, TOKEN):
         assert key not in reply
     assert "/txcm ccall" in run_command(gateway, event, "help")
