@@ -9,3 +9,12 @@ tags:
   - tencent
   - qq-channel
   - mcp
+
+short_desc: 查询 QQ 频道帖子、参与讨论并管理频道成员。
+category: integration
+contributors:
+  - name: piexian
+  - name: buyun14
+links:
+  documentation: https://github.com/piexian/astrbot_plugin_tencent_channel_community#快速开始
+  issues: https://github.com/piexian/astrbot_plugin_tencent_channel_community/issues
