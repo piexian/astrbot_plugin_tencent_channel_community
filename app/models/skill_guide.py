@@ -4,8 +4,8 @@ from __future__ import annotations
 
 SECTIONS: dict[str, str] = {
     "login": (
-        '连接：用 txcm_introspect {"kind":"status"} 查看公共状态。需要授权时由管理员执行 /txcm login；'
-        "/txcm token 和 /txcm skill_update 也仅限管理员。只有官方资料下载、本地化并写入成功才算更新技能。"
+        '连接：用 txcm_introspect {"kind":"status"} 查看公共状态。'
+        "绑定账号由管理员执行 /txcm login 扫码，或用 /txcm token 设置凭据。"
     ),
     "risk": (
         "权限：公共元信息不需要插件白名单。账号可见的频道、帖子和成员只给 AstrBot 管理员或插件白名单；"

@@ -2,28 +2,26 @@ import asyncio
 import base64
 import json
 from collections.abc import AsyncGenerator
-from pathlib import Path
 from typing import Any
 
 import aiohttp
 import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
-from astrbot.api.star import Context, Star, StarTools
+from astrbot.api.star import Context, Star
 from astrbot.core.star.filter.command import GreedyStr
 
 from .app.core.constants import (
     CONFIG_DEFAULTS,
     CONFIG_PATHS,
     DEFAULT_GUILD_LIST_ARGUMENTS,
-    DEFAULT_MCP_ENDPOINT,
     PLUGIN_NAME,
 )
 from .app.core.errors import TencentChannelError, WriteOutcomeUnknown
 from .app.core.permissions import Access, Caller, tool_access
 from .app.models.cli_reference import CLI_COMMANDS, ENDPOINT_GUIDE
 from .app.models.skill_guide import skill_guide_text
-from .app.services import semantic_tools, skill_localize, skill_source
+from .app.services import semantic_tools
 from .app.services.device_login import DeviceLoginMixin
 from .app.services.mcp_client import McpClientMixin
 from .app.utils import mcp_protocol, tool_result
@@ -140,25 +138,6 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
             lines.append(f"下一页：/txcm list {result['next']}")
         return "\n".join(lines)
 
-    async def _status_payload(self) -> dict[str, Any]:
-        await self._initialize_mcp()
-        tools = await self._list_mcp_tools()
-        payload: dict[str, Any] = {
-            "endpoint": (
-                DEFAULT_MCP_ENDPOINT
-                if self._cfg("mcp_endpoint") == DEFAULT_MCP_ENDPOINT
-                else "自定义 MCP 端点"
-            ),
-            "token_configured": bool(self._token()),
-            "tool_count": len(tools),
-            "cli_command_count": len(CLI_COMMANDS),
-            "write_tools_enabled": self._cfg("enable_write_tools") is True,
-            "high_risk_tools_enabled": self._cfg("enable_high_risk_tools") is True,
-        }
-        payload["skill_update"] = await self._check_skill_update()
-        payload["skill_update"].pop("error", None)
-        return payload
-
     def _resolve_cli_command_key(self, command: str) -> str:
         """把用户输入的 CLI 命令归一化为 domain.action。
 
@@ -221,89 +200,9 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
             return {key: ENDPOINT_GUIDE[key]}
         return ENDPOINT_GUIDE
 
-    async def _ensure_skill_source(
-        self, cache_dir: Path, *, force: bool = False
-    ) -> dict[str, Any]:
-        session = await self._get_session()
-        proxy = str(self._cfg("proxy", "") or "").strip() or None
-        refresh = await skill_source.refresh_skill_cache(
-            cache_dir, session, proxy, force=force
-        )
-        logger.debug(f"[txcm] 官方 Skill 缓存刷新结果：{refresh}")
-        return refresh
-
-    async def _localize_official_skill(self, *, force: bool = False) -> dict[str, Any]:
-        """下载官方 Skill 并调用模型本地化；任何失败保留现有技能。"""
-        try:
-            data_dir = StarTools.get_data_dir(PLUGIN_NAME)
-        except (OSError, RuntimeError) as exc:
-            return {"error": f"无法定位插件数据目录：{exc}", "stage": "storage"}
-        cache_dir = data_dir / "skill"
-        refresh = await self._ensure_skill_source(cache_dir, force=force)
-        if refresh.get("error"):
-            return {**refresh, "stage": "download"}
-        official_version = str(
-            refresh.get("latest_version") or refresh.get("cached_version") or ""
-        )
-        if not official_version:
-            return {"error": "无法确定官方 Skill 版本", "stage": "download"}
-        current = skill_localize.localized_skill_version(data_dir)
-        if not force and current == official_version:
-            return {
-                "skipped": "本地化技能已是该版本",
-                "localized_version": current,
-                "official_version": official_version,
-            }
-        files = skill_source.official_files(cache_dir)
-        if not files.get("SKILL.md"):
-            return {"error": "官方缓存缺少 SKILL.md", "stage": "download"}
-        provider_id = str(self._cfg("skill_localize_provider", "") or "").strip()
-        if provider_id:
-            provider = self.context.get_provider_by_id(provider_id)
-        else:
-            provider = await self.context.get_using_provider_async()
-        if provider is None:
-            return {
-                "error": "未配置可用的 LLM 供应商",
-                "stage": "localize",
-                "official_version": official_version,
-            }
-        prompt = skill_localize.build_localize_prompt(
-            files, official_version, semantic_tools.catalog_rows()
-        )
-        logger.debug(
-            f"[txcm] Skill 本地化：provider={'自定义' if provider_id else '主 LLM'} "
-            f"official=v{official_version} prompt_chars={len(prompt)} "
-            f"official_files={sorted(files)}"
-        )
-        response = await provider.text_chat(
-            prompt=prompt,
-            system_prompt=skill_localize.SYSTEM_PROMPT,
-        )
-        completion_text = str(response.completion_text or "")
-        try:
-            payload = skill_localize.parse_localized_payload(completion_text)
-        except ValueError as exc:
-            return {
-                "error": str(exc),
-                "stage": "localize",
-                "official_version": official_version,
-            }
-        try:
-            skill_localize.write_localized_skill(data_dir, payload)
-        except OSError as exc:
-            return {"error": f"无法保存本地化 Skill：{exc}", "stage": "storage"}
-        logger.debug(f"[txcm] Skill 本地化写盘完成：{sorted(payload)}")
-        return {
-            "localized_version": official_version,
-            "official_version": official_version,
-            "files": sorted(payload),
-        }
-
     def _help_text(self) -> str:
         return (
             "腾讯频道社区管理工具指令：\n"
-            "/txcm status - 查看网关状态和 Token 是否已配置\n"
             "/txcm token <token> - 管理员写入 QQ AI Connect Token\n"
             "/txcm login - 管理员发起设备码登录\n"
             "/txcm tools [关键词] - 列出 MCP 工具\n"
@@ -314,8 +213,7 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
             "/txcm list [cursor] - 分页查看已加入频道，按回复中的命令继续\n"
             "/txcm call <工具名> <JSON> - 调用原始 MCP 工具\n"
             "/txcm ccall <domain.action> <JSON> - 按 CLI 命令名调用 MCP 工具\n"
-            "/txcm guide [topic] - 查看插件使用指引\n"
-            "/txcm skill_update - 管理员刷新并本地化官方 Skill"
+            "/txcm guide [topic] - 查看插件使用指引"
         )
 
     @filter.command_group("txcm")
@@ -328,38 +226,6 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
     ) -> AsyncGenerator[MessageEventResult, None]:
         """显示腾讯频道插件帮助。"""
         yield event.plain_result(self._help_text())
-
-    @txcm.command("status")
-    async def txcm_status(
-        self, event: AstrMessageEvent
-    ) -> AsyncGenerator[MessageEventResult, None]:
-        """检查腾讯频道 MCP 状态。"""
-        try:
-            payload = await self._status_payload()
-        except TencentChannelError as exc:
-            yield event.plain_result(f"腾讯频道状态检查失败：{exc}")
-            return
-
-        lines = [
-            "腾讯频道 MCP 状态",
-            f"端点：{payload['endpoint']}",
-            f"Token：{'已配置' if payload['token_configured'] else '未配置'}",
-            f"工具数：{payload['tool_count']}",
-            f"CLI 映射：{payload['cli_command_count']} 条",
-            f"写操作：{'开启' if payload['write_tools_enabled'] else '关闭'}",
-            f"高风险操作：{'开启' if payload['high_risk_tools_enabled'] else '关闭'}",
-        ]
-        skill = payload.get("skill_update")
-        if isinstance(skill, dict):
-            current = skill.get("current_version", "?")
-            latest = skill.get("latest_version")
-            if latest:
-                tag = "（有新版）" if skill.get("update_available") else "（最新）"
-                lines.append(f"Skill 版本：当前 {current}，官方 {latest} {tag}")
-            else:
-                hint = skill.get("error_hint") or skill.get("error") or "未知原因"
-                lines.append(f"Skill 版本：当前 {current}，官方版本检测失败（{hint}）")
-        yield event.plain_result("\n".join(lines))
 
     @txcm.custom_filter(filter.PermissionTypeFilter, filter.PermissionType.ADMIN)
     @txcm.command("token")
@@ -650,33 +516,3 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
     ) -> AsyncGenerator[MessageEventResult, None]:
         """查看踩坑附录使用规则。"""
         yield event.plain_result(skill_guide_text(str(topic or "")))
-
-    @txcm.custom_filter(filter.PermissionTypeFilter, filter.PermissionType.ADMIN)
-    @txcm.command("skill_update")
-    async def txcm_skill_update(
-        self,
-        event: AstrMessageEvent,
-    ) -> AsyncGenerator[MessageEventResult, None]:
-        """将官方 Skill 本地化并保存到插件数据目录。"""
-        caller = Caller.from_event(event)
-        if not caller.is_admin or not caller.interactive:
-            yield event.plain_result("只有交互会话中的 AstrBot 管理员可以刷新 Skill。")
-            return
-        result = await self._localize_official_skill(force=True)
-        if result.get("error"):
-            yield event.plain_result(
-                f"Skill 本地化失败（{result.get('stage') or 'unknown'}）：{result['error']}"
-                "；现有技能保持不变。"
-            )
-            return
-        if result.get("skipped"):
-            yield event.plain_result(
-                f"官方 Skill {result.get('official_version')} 未变化，本地化技能仍为"
-                f" {result.get('localized_version')}。"
-            )
-            return
-        yield event.plain_result(
-            f"Skill 本地化完成：v{result.get('localized_version')}"
-            f"（{', '.join(result.get('files', []))}）\n"
-            f"保存位置：data/plugin_data/{PLUGIN_NAME}/{skill_localize.LOCALIZED_SKILL_DIR.as_posix()}/"
-        )

@@ -16,8 +16,6 @@ from ..core.constants import (
     DEFAULT_MCP_ENDPOINT,
     PLUGIN_NAME,
     PLUGIN_VERSION,
-    SKILL_UPDATE_CHECK_URL,
-    SKILL_VERSION,
 )
 from ..core.errors import TencentChannelError, WriteOutcomeUnknown, WriteRejected
 from ..core.permissions import Access, Caller, tool_access
@@ -609,35 +607,3 @@ class McpClientMixin:
         return is_rate_limit_payload(
             getattr(exc, "data", None)
         ) or is_rate_limit_payload(str(exc))
-
-    async def _check_skill_update(self) -> dict[str, Any]:
-        """HEAD 请求检测官方 Skill 是否有新版本。"""
-        result: dict[str, Any] = {
-            "latest_version": None,
-            "current_version": SKILL_VERSION,
-            "update_available": False,
-        }
-        session = await self._get_session()
-        proxy = str(self._cfg("proxy", "") or "").strip() or None
-        try:
-            async with session.head(
-                SKILL_UPDATE_CHECK_URL,
-                proxy=proxy,
-                timeout=aiohttp.ClientTimeout(total=10),
-                allow_redirects=True,
-            ) as response:
-                latest = response.headers.get("x-cos-meta-tcc-version")
-                if latest:
-                    result["latest_version"] = latest
-                    result["update_available"] = latest != SKILL_VERSION
-                else:
-                    result["error"] = "响应缺少 x-cos-meta-tcc-version 头"
-                    result["error_hint"] = (
-                        "官方版本检测失败（响应缺少版本信息），如需详情请查看日志。"
-                    )
-        except Exception as exc:  # 兜底写入结果字段，不向外抛出
-            result["error"] = str(exc)
-            result["error_hint"] = (
-                f"官方版本检测失败：{type(exc).__name__}，如需详情请查看日志。"
-            )
-        return result

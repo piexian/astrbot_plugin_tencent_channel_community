@@ -20,7 +20,6 @@ from ..core.constants import (
     DEFAULT_MCP_ENDPOINT,
     POLL_DEVICE_TOKEN_OIDB,
     REQUEST_DEVICE_CODE_OIDB,
-    SKILL_UPDATE_CHECK_URL,
 )
 
 CLI_COMMANDS: dict[str, dict[str, Any]] = {
@@ -474,10 +473,5 @@ ENDPOINT_GUIDE: dict[str, dict[str, Any]] = {
             "发帖/改帖上传图片或视频时由 apply_media_upload 返回动态上传地址，"
             "请求体是 CLI 内部编码的分片上传二进制协议。"
         ),
-    },
-    "skill_update_check": {
-        "method": "HEAD",
-        "url": SKILL_UPDATE_CHECK_URL,
-        "description": "官方 Skill/CLI 更新检测端点，读取 x-cos-meta-tcc-version 等响应头。",
     },
 }

@@ -77,6 +77,8 @@ def test_each_linked_official_reference_identifies_itself_before_cli_instruction
     assert len(references) == 4
     for ref in references:
         assert f"(references/{ref.name})" in skill
-        first_note = ref.read_text("utf-8").split("\n\n")[1]
+        text = ref.read_text("utf-8")
+        assert tool_names(text) <= semantic.SPECS.keys()
+        first_note = text.split("\n\n")[1]
         assert "官方 CLI 协议资料" in first_note
         assert "不能作为 AstrBot 调用步骤" in first_note
