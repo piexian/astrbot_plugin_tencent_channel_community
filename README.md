@@ -4,7 +4,7 @@
 
 ## 环境要求
 
-- Python >= 3.12，AstrBot >= 4.16，aiohttp >= 3.9.0。
+- Python >= 3.12，AstrBot >= 4.29.4，aiohttp >= 3.9.0。
 
 ## 安装
 
