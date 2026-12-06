@@ -36,6 +36,9 @@ SECTIONS: dict[str, str] = {
     "feed": (
         '查帖：txcm_search {"scope":"feeds","guild":"name:读书会","query":"活动"} 搜频道内帖子。'
         "跨频道用 scope=global；语义搜索用 scope=semantic，只有实际返回 130001 才提示当前不可用。"
+        '频道内组合问答用 txcm_search {"scope":"ask","guild":"name:读书会","channel":"活动","query":"在哪里签到？","limit":3}。'
+        "channel 可省略。工具从搜索首页按相关度选帖（limit 默认 5，最多 8），再从每帖前 20 条评论中按相关度选出最多 5 条。"
+        "items 返回帖子及其入选评论，不分页，不传 cursor。"
         "txcm_feeds 传 guild 看主页（默认 hot），另传 channel 看版块（默认 latest，也可 replied）。"
         "txcm_feed 的 action=detail/comments/replies 都需要 feed_id，回复页还要 comment_id。"
     ),
@@ -75,16 +78,12 @@ SECTIONS: dict[str, str] = {
     "cli": (
         "协议参考：txcm_introspect 用 kind 选择 status、tools、schema、cli、map 或 endpoints。"
         "tools/cli 可用 query 筛选，schema 传网关 tool_name，map 传 CLI command，endpoints 可传 topic。"
-        "网关目录和官方 CLI 协议资料不能作为 AstrBot 调用步骤。"
+        "用户可在聊天中用 /txcm call 或 /txcm ccall 调用原始协议，按目标操作和参数检查权限。"
+        "模型只使用语义工具，网关目录和官方 CLI 资料不能作为 AstrBot 调用步骤。"
     ),
     "error_codes": (
         "结果：先看 ok 和 error。151 表示登录态验证失败；153 表示限流。只读查询可稍后重试。"
         "写入返回 outcome=unknown 表示结果待核实；先查目标状态，不要自动重发或报告成功。"
-    ),
-    "migration": (
-        "迁移：旧 txcm_ask_channel 用 guild、question 和可选 limit 搜帖、按相关度选帖，再读取并排序评论，返回带作者和时间的回答素材。"
-        "txcm_call_tool 和 txcm_call_cli_command 仅保留给管理员，不能绕过目标工具的授权。"
-        "新工具不可见时，由管理员按新名称检查宿主的工具启用状态和权限。"
     ),
 }
 
@@ -95,7 +94,6 @@ _TOPIC_ALIASES = {
     "inline": "markdown",
     "feed_type": "markdown",
     "alter_feed": "markdown",
-    "shortcut": "migration",
 }
 
 

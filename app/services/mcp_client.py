@@ -1,16 +1,4 @@
-"""MCP 网关交互层：HTTP 请求、JSON-RPC 握手与重试、结果解析、限速与缓存。
-
-拆成 mixin 而不是独立客户端对象，是为了让 ``self._post_json`` / ``self._mcp_request``
-等方法仍然挂在插件类上 —— 已有回归测试直接替换 ``_post_json`` 打桩，这样的拆分
-行为零变化。混入方（插件类）需要提供：
-
-- ``self.config`` 以及 ``_cfg()``（配置读取，定义在插件类里）
-- ``self._session`` / ``self._server_info`` / ``self._tool_cache``
-- ``self._throttle_lock`` / ``self._last_call_at`` / ``self._data_cache``
-
-失败分类（哪些错误值得重试）与凭据脱敏都放在 mcp_protocol，便于与 ``_post_json``
-抛出的中文文案对齐并单测。
-"""
+"""腾讯频道 MCP 网关的握手、请求、限速与工具目录缓存。"""
 
 from __future__ import annotations
 
@@ -82,26 +70,33 @@ def _authorize_tool(caller: Caller, cfg, name: str, arguments: dict) -> Access:
     return access
 
 
-class _WriteRequest(dict):
-    """只在本地保留调用者，JSON-RPC 请求体只包含字典中的字段。"""
+class _ReadRejected(TencentChannelError):
+    """本地授权拒绝的读请求不参与网关重试。"""
+
+
+class _ToolCallParams(dict):
+    """调用者只保存在本地，JSON 只包含 MCP 工具名和实际参数。"""
 
     def __init__(self, caller: Caller, name: str, arguments: dict):
+        super().__init__(name=name, arguments=arguments)
+        self.caller = caller
+
+    def authorize(self, cfg) -> None:
+        _authorize_tool(self.caller, cfg, self["name"], self["arguments"])
+
+
+class _WriteRequest(dict):
+    def __init__(self, params: _ToolCallParams):
         super().__init__(
             jsonrpc="2.0",
             id=f"astrbot-{time.time_ns()}",
             method="tools/call",
-            params={"name": name, "arguments": arguments},
-        )
-        self.caller = caller
-
-    def authorize(self, cfg) -> None:
-        _authorize_tool(
-            self.caller, cfg, self["params"]["name"], self["params"]["arguments"]
+            params=params,
         )
 
 
 class McpClientMixin:
-    """腾讯频道 MCP 网关的请求、握手、重试与数据缓存。"""
+    """处理网关读写请求与授权。"""
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -141,12 +136,15 @@ class McpClientMixin:
         try:
             if authorization:
                 self._require_current_account(token)
-            if write:
-                payload.authorize(self._cfg)
+            if payload.get("method") == "tools/call":
+                params = payload.get("params")
+                if not isinstance(params, _ToolCallParams):
+                    raise TencentChannelError("MCP 工具调用缺少可信的调用者身份。")
+                params.authorize(self._cfg)
         except TencentChannelError as exc:
             if write:
                 raise WriteRejected(str(exc)) from None
-            raise
+            raise _ReadRejected(str(exc)) from None
         try:
             started = time.perf_counter()
             logger.debug(
@@ -211,43 +209,6 @@ class McpClientMixin:
             raise TencentChannelError("腾讯频道端点返回了非 JSON 响应。") from exc
         return data
 
-    def _cache_ttl(self) -> float:
-        """数据集缓存有效期（秒），<=0 表示不缓存。"""
-        try:
-            return max(0.0, float(self._cfg("cache_ttl_seconds", 300) or 0))
-        except (TypeError, ValueError):
-            return 300.0
-
-    def _cache_get(self, key: str, *, caller: Caller) -> Any:
-        """读缓存；过期或**空结果**都视为未命中。
-
-        空结果（`[]` / `{}`）不参与缓存，否则一次偶发的空响应会把频道列表
-        或版块列表固定成"没有数据"整整一个 TTL（默认 300 秒），
-        导致 5 个语义化工具全部不可用。
-        """
-        caller.require(Access.ACCOUNT_READ, self._cfg)
-        if self._cache_ttl() <= 0:
-            return None
-        entry = self._data_cache.get(key)
-        if not entry:
-            return None
-        stored_at, value = entry
-        if time.monotonic() - stored_at > self._cache_ttl():
-            self._data_cache.pop(key, None)
-            return None
-        if not value:
-            return None
-        return value
-
-    def _cache_set(
-        self, key: str, value: Any, *, account_cache: dict[str, tuple[float, Any]]
-    ) -> None:
-        """只向发起读取时的账号缓存写入非空结果。"""
-        if account_cache is not self._data_cache:
-            raise TencentChannelError("频道账号已切换，请重新查询。")
-        if value and self._cache_ttl() > 0:
-            account_cache[key] = (time.monotonic(), value)
-
     async def _throttle(self) -> None:
         """串行化并发调用并保证最小请求间隔。
 
@@ -267,13 +228,6 @@ class McpClientMixin:
                     logger.debug(f"[txcm] 全局限速：等待 {wait * 1000:.0f}ms 后发请求")
                     await asyncio.sleep(wait)
             self._last_call_at = time.monotonic()
-
-    def _tool_payload(self, parsed: dict[str, Any]) -> Any:
-        """取 MCP 返回的业务数据：优先结构化内容，退回解析出的 message。"""
-        structured = parsed.get("structured")
-        if structured not in (None, {}, []):
-            return structured
-        return parsed.get("message")
 
     def _mcp_url(self, token: str) -> str:
         """拼接 MCP 端点 URL，并把 Token 作为 query 参数带上。
@@ -374,6 +328,8 @@ class McpClientMixin:
                 self._require_current_account(account_token)
             try:
                 data = await self._post_json(url, payload, headers)
+            except _ReadRejected:
+                raise
             except TencentChannelError as exc:
                 last_detail = mcp_protocol.redact_token(str(exc), token)
                 if attempt < MCP_MAX_ATTEMPTS and mcp_protocol.is_transient_mcp_failure(
@@ -549,11 +505,13 @@ class McpClientMixin:
         if is_rate_limit_payload(parsed):
             return "腾讯频道接口触发频率限制，请等待约 70 秒后重试。"
         if code == "20047" or "需要加入" in text or "加入后" in text:
-            return "该频道需要先加入才能浏览，请用 search_guild_content 找到并加入频道后重试。"
+            return "该频道需要先加入才能浏览。可用 txcm_search 的 global 范围查找频道。"
         if code == "130000" or "搜索失败" in text:
-            return "搜索失败，该频道可能未加入。search-guild-feeds 只能搜索已加入频道，请先加入后重试。"
+            return (
+                "搜索失败，频道内帖子搜索只支持已加入的频道。请确认账号已加入后重试。"
+            )
         if code == "20006" or "加入频道后可互动" in text:
-            return "该频道未开放访客互动，需先加入频道才能评论或回复，请用 join_guild 加入后重试。"
+            return "该频道未开放访客互动，需先加入频道才能评论或回复。"
         if code == "100707" or "未回复" in text:
             return "私信发送受限，对方未回复前只能发送 1 条消息，请等待对方回复后再发。"
         if "required" in text.lower() or "参数" in text or "validation" in text.lower():
@@ -569,8 +527,9 @@ class McpClientMixin:
         if not token:
             raise TencentChannelError("未配置腾讯频道账号。")
         self._require_current_account(token)
-        request = _WriteRequest(caller, name, arguments)
-        request.authorize(self._cfg)
+        params = _ToolCallParams(caller, name, arguments)
+        params.authorize(self._cfg)
+        request = _WriteRequest(params)
         try:
             response = await self._post_json(
                 self._mcp_url(token),
@@ -619,17 +578,18 @@ class McpClientMixin:
         if access in (Access.WRITE, Access.HIGH_RISK):
             return await self._write_once(normalized, arguments, caller, account_token)
 
+        params = _ToolCallParams(caller, normalized, arguments)
         try:
             response = await self._mcp_request(
                 "tools/call",
-                {"name": normalized, "arguments": arguments},
+                params,
                 account_token=account_token,
                 with_authorization=True,
                 expect_tool_result=True,
             )
             return self._extract_tool_result(response)
         except TencentChannelError as exc:
-            if not self._is_rate_limit_error(exc):
+            if isinstance(exc, _ReadRejected) or not self._is_rate_limit_error(exc):
                 raise
             logger.warning(
                 f"[{PLUGIN_NAME}] {normalized} 触发频率限制，70 秒后自动重试一次"
@@ -637,7 +597,7 @@ class McpClientMixin:
             await asyncio.sleep(70)
             response = await self._mcp_request(
                 "tools/call",
-                {"name": normalized, "arguments": arguments},
+                params,
                 account_token=account_token,
                 with_authorization=True,
                 expect_tool_result=True,

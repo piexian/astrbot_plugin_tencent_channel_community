@@ -118,34 +118,25 @@ def test_write_transport_posts_once_and_distinguishes_refusal(fault, caplog):
     assert TOKEN not in json.dumps(result) and TOKEN not in caplog.text
 
 
-@pytest.mark.parametrize("entry", ["raw", "cli", "gateway"])
 @pytest.mark.parametrize("fault", ["disconnect", "rate_limit"])
-def test_other_write_entrypoints_never_replay(entry, fault, monkeypatch):
+def test_call_mcp_tool_does_not_replay_unknown_or_rejected_writes(fault, monkeypatch):
     b = Boundary()
     if fault == "disconnect":
         b.failure = "disconnect"
-        expected = common.WriteOutcomeUnknown
+        expected, message = common.WriteOutcomeUnknown, "待核实"
     else:
         b.result = {
             "isError": True,
             "_meta": {"AdditionalFields": {"retCode": 153, "errMsg": TOKEN}},
         }
-        expected = common.WriteRejected
+        expected, message = common.WriteRejected, "153"
 
     async def no_retry(seconds):
         pytest.fail(f"写请求尝试等待 {seconds} 秒后重发")
 
     monkeypatch.setattr(asyncio, "sleep", no_retry)
-    if entry == "raw":
-        call = b.plugin.tool_call_tool(ADMIN, NAME, arguments_json=json.dumps(ARGS))
-    elif entry == "cli":
-        call = b.plugin.tool_call_cli_command(
-            ADMIN, "manage.push-group-dm-msg", arguments_json=json.dumps(ARGS)
-        )
-    else:
-        call = b.plugin.call_mcp_tool(NAME, ARGS, caller=ADMIN)
-    with pytest.raises(expected) as caught:
-        asyncio.run(call)
+    with pytest.raises(expected, match=message) as caught:
+        asyncio.run(b.plugin.call_mcp_tool(NAME, ARGS, caller=ADMIN))
     assert TOKEN not in str(caught.value) and TOKEN not in repr(caught.value.data)
     assert b.sent == [({"name": NAME, "arguments": ARGS}, False)]
 
@@ -249,14 +240,18 @@ def test_operation_rechecks_account_and_write_permission_before_post():
     b = Boundary()
     op = common.WriteOperation(b.plugin, ADMIN, common.Access.WRITE)
     b.plugin._set_cfg("qq_ai_connect_token", "other-offline-account")
-    assert not asyncio.run(op.send(NAME, ARGS))["ok"] and not b.sent
+    changed = asyncio.run(op.send(NAME, ARGS))
+    assert changed["outcome"] == "rejected" and "账号已切换" in changed["error"]
+    assert not b.sent
 
     async def revoke():
         b.plugin._set_cfg("enable_write_tools", False)
         return SimpleNamespace(post=b.post)
 
     b.plugin._get_session = revoke
-    assert not b.send()["ok"] and not b.sent
+    denied = b.send()
+    assert denied["outcome"] == "rejected" and "启用写操作工具" in denied["error"]
+    assert not b.sent
 
 
 def test_cannot_resend_uncertain_operation():

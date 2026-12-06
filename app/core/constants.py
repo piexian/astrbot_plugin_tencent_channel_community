@@ -1,13 +1,9 @@
-"""插件级常量：配置键映射、工具清单、协议与端点默认值。
-
-这些值被 main.py、mcp_client.py、cli_reference.py 共同引用，集中放一处是为了避免
-"同一条信息写两遍、改了一处漏了一处"的漂移（端点 URL 就踩过这个坑）。
-"""
+"""插件的配置键、协议端点和 MCP 操作权限分类。"""
 
 from __future__ import annotations
 
 PLUGIN_NAME = "astrbot_plugin_tencent_channel_community"
-PLUGIN_VERSION = "v0.5.0"
+PLUGIN_VERSION = "v0.5.1"
 
 DEFAULT_MCP_ENDPOINT = "https://graph.qq.com/mcp_gateway/open_platform_agent_mcp/mcp"
 DEFAULT_AUTH_BASE_URL = (
@@ -27,46 +23,6 @@ SKILL_VERSION = "1.1.5"
 REQUEST_DEVICE_CODE_OIDB = {"uint32_command": "0x995b", "uint32_service_type": "1"}
 POLL_DEVICE_TOKEN_OIDB = {"uint32_command": "0x995d", "uint32_service_type": "1"}
 
-LEGACY_LLM_TOOL_NAMES = (
-    "txcm_status",
-    "txcm_list_tools",
-    "txcm_get_tool_schema",
-    "txcm_list_guilds",
-    "txcm_guild_channels",
-    "txcm_search_feeds",
-    "txcm_latest_feeds",
-    "txcm_read_feed",
-    "txcm_do_comment",
-    "txcm_ask_channel",
-    "txcm_call_tool",
-    "txcm_list_cli_commands",
-    "txcm_get_cli_mapping",
-    "txcm_call_cli_command",
-    "txcm_endpoint_guide",
-)
-
-TXCM_LLM_TOOL_NAMES = (
-    *LEGACY_LLM_TOOL_NAMES,
-    "txcm_search",
-    "txcm_feeds",
-    "txcm_feed",
-    "txcm_share",
-    "txcm_guild",
-    "txcm_members",
-    "txcm_publish",
-    "txcm_comment",
-    "txcm_react",
-    "txcm_feed_admin",
-    "txcm_guild_edit",
-    "txcm_channel_edit",
-    "txcm_membership",
-    "txcm_moderate",
-    "txcm_role",
-    "txcm_notice",
-    "txcm_message",
-    "txcm_introspect",
-)
-
 # 配置键 -> (_conf_schema.json 中的分组名, 分组内的键名)。
 # 新增配置键必须同时补进 _conf_schema.json 和这里，否则 WebUI 里改了也不生效。
 CONFIG_PATHS = {
@@ -76,7 +32,6 @@ CONFIG_PATHS = {
     "proxy": ("connection_settings", "proxy"),
     "skill_localize_provider": ("tool_settings", "skill_localize_provider"),
     "min_request_interval_ms": ("connection_settings", "min_request_interval_ms"),
-    "cache_ttl_seconds": ("connection_settings", "cache_ttl_seconds"),
     "enable_write_tools": ("tool_settings", "enable_write_tools"),
     "enable_high_risk_tools": ("tool_settings", "enable_high_risk_tools"),
     "write_allow_users": ("tool_settings", "write_allow_users"),
@@ -103,7 +58,6 @@ CONFIG_DEFAULTS = {
     "write_allow_sessions": [],
     "cache_tool_schema": True,
     "min_request_interval_ms": 400,
-    "cache_ttl_seconds": 300,
     "device_code_request_url": DEFAULT_DEVICE_CODE_REQUEST_URL,
     "device_token_poll_url": DEFAULT_DEVICE_TOKEN_POLL_URL,
     "login_timeout_seconds": 420,
@@ -111,9 +65,6 @@ CONFIG_DEFAULTS = {
     "login_request_payload_json": "{}",
     "login_poll_payload_json": "{}",
 }
-
-# 旧工具列表仍引用此集合；可用性由本次网关响应判定。
-UNAVAILABLE_TOOLS: set[str] = set()
 
 ACCOUNT_READ_TOOLS = {
     "get_channel_timeline_feeds",

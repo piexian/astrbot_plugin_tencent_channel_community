@@ -1,8 +1,4 @@
-"""MCP 层回归测试：Token 摆放位置、握手补发 notifications/initialized。
-
-这些是 v0.3.x 踩过的坑，用假 transport 固化住，避免回归。
-测试使用实际 AstrBot SDK 和离线传输。
-"""
+"""用真实 AstrBot 的注册接口、命令过滤器和离线传输验证 MCP 与权限。"""
 
 from __future__ import annotations
 
@@ -33,11 +29,12 @@ TOKEN = "tok:v1_abc"
 ENDPOINT = "https://example.invalid/mcp"
 
 
-def make_instance():
+def make_instance(context=None):
     from astrbot.core.provider.func_tool_manager import FunctionToolManager
 
-    context = main.Context.__new__(main.Context)
-    context.provider_manager = SimpleNamespace(llm_tools=FunctionToolManager())
+    if context is None:
+        context = main.Context.__new__(main.Context)
+        context.provider_manager = SimpleNamespace(llm_tools=FunctionToolManager())
     return main.TencentChannelCommunityPlugin(
         context,
         {
@@ -88,6 +85,12 @@ def ack_response(url, payload, headers):
     }
 
 
+def guild_list_response(name, cookie=""):
+    guild = {"uint64GuildId": "17", "msgGuildInfo": {"bytesGuildName": name}}
+    data = {"msgRspSortGuilds": [guild], "bytesCookie": cookie}
+    return {"result": {"structuredContent": data}}
+
+
 @pytest.fixture
 def gateway():
     inst = make_instance()
@@ -102,6 +105,10 @@ def registered(gateway):
 
 
 def run_command(inst, event, text, core_config=None):
+    return asyncio.run(run_command_async(inst, event, text, core_config))
+
+
+async def run_command_async(inst, event, text, core_config=None):
     event.message_str = "txcm " + text
     group = inst.txcm.parent_group
     name = text.split()[0]
@@ -110,12 +117,9 @@ def run_command(inst, event, text, core_config=None):
     if not group.filter(event, cfg) or not command.filter(event, cfg):
         return None
 
-    async def collect():
-        handler = command.get_handler_md().handler
-        results = handler(inst, event, **event.get_extra("parsed_params"))
-        return "\n".join([result.get_plain_text() async for result in results])
-
-    return asyncio.run(collect())
+    handler = command.get_handler_md().handler
+    results = handler(inst, event, **event.get_extra("parsed_params"))
+    return "\n".join([result.get_plain_text() async for result in results])
 
 
 def install_fake_transport(inst, calls, *, tool_result=None):
@@ -242,41 +246,6 @@ def test_non_retryable_error_is_not_retried():
             )
         )
     assert attempts["count"] == 1
-
-
-def test_empty_cache_is_treated_as_miss():
-    """空结果不能进缓存，否则一次偶发空响应会锁死 300 秒。"""
-    inst = make_instance()
-    inst._cache_set("guilds", [], account_cache=inst._data_cache)
-    assert inst._cache_get("guilds", caller=admin_caller()) is None
-    inst._cache_set("guilds", [{"guild_id": "1"}], account_cache=inst._data_cache)
-    assert inst._cache_get("guilds", caller=admin_caller()) == [{"guild_id": "1"}]
-
-
-def test_schema_declared_config_keys_are_readable():
-    """schema 里声明的键必须在 CONFIG_PATHS 注册，否则 WebUI 设置永远不生效。"""
-    assert constants.CONFIG_PATHS["min_request_interval_ms"] == (
-        "connection_settings",
-        "min_request_interval_ms",
-    )
-    assert constants.CONFIG_PATHS["cache_ttl_seconds"] == (
-        "connection_settings",
-        "cache_ttl_seconds",
-    )
-
-    inst = make_instance()
-    inst.config["connection_settings"]["min_request_interval_ms"] = 1500
-    inst.config["connection_settings"]["cache_ttl_seconds"] = 0
-    assert inst._cfg("min_request_interval_ms") == 1500
-    assert inst._cache_ttl() == 0.0  # 0 表示关闭缓存，不能被默认值覆盖
-
-
-def test_declared_tool_names_match_registered_tools():
-    """TXCM_LLM_TOOL_NAMES 白名单必须与实际注册的工具一一对应。"""
-    inst = make_instance()
-    asyncio.run(inst.initialize())
-    tools = inst.context.get_llm_tool_manager().func_list
-    assert {tool.name for tool in tools} == set(constants.TXCM_LLM_TOOL_NAMES)
 
 
 def test_plugin_class_keeps_gateway_mixins():
@@ -530,7 +499,7 @@ def test_allowlists_are_exact_and_use_plugin_config(gateway):
         ("invalid", "admin", True, False),
     ],
 )
-def test_raw_llm_uses_current_input_identity(
+def test_admin_only_semantic_tool_uses_current_input_permissions(
     gateway, registered, state, event_role, cap, allowed
 ):
     from astrbot.core.agent.run_context import ContextWrapper
@@ -550,19 +519,22 @@ def test_raw_llm_uses_current_input_identity(
         from astrbot.core.agent.runtime import AgentPermissions, AgentRole
 
         ctx.context.permissions = AgentPermissions(AgentRole(state))
-    for name, kwargs in [
-        ("txcm_call_tool", {"tool_name": "get_feed_detail"}),
-        ("txcm_call_cli_command", {"command": "feed.get-feed-detail"}),
-    ]:
-        tool = registered.get_func(name)
-        reply = json.loads(
-            asyncio.run(tool.call(ctx, **kwargs, arguments_json='{"feedId":"f1"}'))
-        )
-        if allowed:
-            assert reply.get("result", reply)["code"] == 0
-        else:
-            assert reply["ok"] is False
-    assert gateway._post_json.await_count == (2 if allowed else 0)
+    gateway._post_json.side_effect = [
+        {"result": {"structuredContent": {"noticeList": [{"noticeId": "N1"}]}}}
+    ]
+    notice = registered.get_func("txcm_notice")
+    reply = json.loads(asyncio.run(notice.call(ctx, action="system", limit=1)))
+    if allowed:
+        assert reply["ok"] and reply["items"] == [{"noticeId": "N1"}]
+        gateway._post_json.assert_awaited_once()
+        assert gateway._post_json.await_args.args[1]["params"] == {
+            "name": "get_notice_list",
+            "arguments": {"limit": 1},
+        }
+    else:
+        assert not reply["ok"] and not reply["items"]
+        assert ("身份" if state == "invalid" else "管理员") in reply["error"]
+        gateway._post_json.assert_not_awaited()
 
 
 @pytest.mark.parametrize("source", ["cron", "background_task", "plugin", "legacy_cron"])
@@ -589,36 +561,29 @@ def test_noninteractive_admin_cannot_write(gateway, registered, source):
         "enable_write_tools": True,
         "enable_high_risk_tools": True,
     }
-    tool = registered.get_func("txcm_call_tool")
-    result = asyncio.run(
-        tool.call(
-            run_context(gateway, event), tool_name="publish_feed", arguments_json="{}"
-        )
-    )
-    assert "后台" in json.loads(result)["error"]
+    tool = registered.get_func("txcm_message")
+    ctx = run_context(gateway, event)
+    result = json.loads(asyncio.run(tool.call(ctx, action="notify_self", text="测试")))
+    assert not result["ok"] and "后台" in result["error"]
     gateway._post_json.assert_not_awaited()
     assert gateway._last_call_at == 0
 
 
-def test_cached_guilds_and_channels_recheck_access(gateway, registered):
-    event = message_event()
-    ctx = run_context(gateway, event)
+def test_revoked_reader_cannot_continue_a_private_guild_page(gateway, registered):
+    ctx = run_context(gateway, message_event())
     gateway._set_cfg("write_allow_users", ["user"])
-    gateway._cache_set(
-        "guilds",
-        [{"guild_id": "17", "name": "私有频道"}],
-        account_cache=gateway._data_cache,
-    )
-    gateway._cache_set(
-        "channels:17", {"88": "私有版块"}, account_cache=gateway._data_cache
-    )
-    tool = registered.get_func("txcm_guild_channels")
-    result = json.loads(asyncio.run(tool.call(ctx, guild="17")))
-    assert result["channels"] == [{"channel_id": "88", "name": "私有版块"}]
+    gateway._post_json.side_effect = [guild_list_response("私有频道", "page-two")]
+    tool = registered.get_func("txcm_guild")
+    first = json.loads(asyncio.run(tool.call(ctx, action="list")))
+    assert first["ok"] and first["next"] and first["items"][0]["name"] == "私有频道"
+    gateway._post_json.assert_awaited_once()
+    gateway._post_json.reset_mock()
+
     gateway._set_cfg("write_allow_users", [])
-    assert json.loads(asyncio.run(tool.call(ctx, guild="17")))["ok"] is False
-    with pytest.raises(main.TencentChannelError, match="白名单"):
-        asyncio.run(gateway._channel_map(main.Caller.from_event(event), "17"))
+    denied = json.loads(
+        asyncio.run(tool.call(ctx, action="list", cursor=first["next"]))
+    )
+    assert not denied["ok"] and denied["items"] == [] and "白名单" in denied["error"]
     gateway._post_json.assert_not_awaited()
 
 
@@ -629,20 +594,32 @@ def test_untrusted_calls_cannot_supply_their_own_identity(gateway, registered):
     }
     with pytest.raises(main.TencentChannelError, match="身份"):
         asyncio.run(gateway.call_mcp_tool("publish_feed", {"is_admin": True}))
+    admin = message_event("owner", room="staff", role="admin")
+    trusted = main.Caller.from_event(admin)
     ctx = run_context(gateway, message_event())
-    result = asyncio.run(
-        registered.get_func("txcm_do_comment").call(
-            ctx, caller=admin_caller(), feed_id="f1", content="x"
-        )
-    )
-    assert json.loads(result)["ok"] is False
-    result = asyncio.run(
-        registered.get_func("txcm_call_tool").call(
-            None, tool_name="get_feed_detail", arguments_json="{}"
-        )
-    )
-    assert json.loads(result)["ok"] is False
+    gateway._set_cfg("write_allow_users", ["user"])
+    tool = registered.get_func("txcm_message")
+    args = {"action": "notify_self", "text": "测试"}
+    for identity in (
+        {"caller": trusted},
+        {"is_admin": True},
+        {"permissions": {"role": "admin"}},
+        {"sender_id": trusted.sender_id},
+        {"umo": trusted.umo},
+    ):
+        denied = json.loads(asyncio.run(tool.call(ctx, **args, **identity)))
+        assert not denied["ok"] and "参数" in denied["error"]
+    missing = json.loads(asyncio.run(tool.call(None, **args)))
+    assert not missing["ok"] and "身份" in missing["error"]
     gateway._post_json.assert_not_awaited()
+
+    accepted = json.loads(asyncio.run(tool.call(run_context(gateway, admin), **args)))
+    assert accepted["ok"] and accepted["outcome"] == "confirmed"
+    gateway._post_json.assert_awaited_once()
+    assert gateway._post_json.await_args.args[1]["params"] == {
+        "name": "push_qq_msg",
+        "arguments": {"text": "测试"},
+    }
 
 
 @pytest.mark.parametrize("revoke", [False, True])
@@ -660,27 +637,35 @@ def test_composite_call_keeps_its_caller_and_rechecks_before_write(
         params = payload["params"]
         sent.append(params["name"])
         if params["name"] == "get_feed_detail":
-            read_started.set()
-            await resume.wait()
-            return {
-                "result": {
-                    "structuredContent": {
-                        "feeds": [{"id": "f1", "createTime": 1, "title": "测试帖"}]
-                    }
+            data = {
+                "feed": {
+                    "id": "f1",
+                    "createTime": 1,
+                    "poster": {"id": "22"},
+                    "channelInfo": {"sign": {"guildId": "17", "channelId": "8"}},
                 }
             }
-        assert params["name"] == "do_comment"
-        assert params["arguments"]["feed"]["id"] == "f1"
-        return ack_response(url, payload, headers)
+        elif params["name"] == "get_my_join_guild_info":
+            read_started.set()
+            await resume.wait()
+            own = {"uint64GuildId": "17", "guildUserInfo": {"uint64Tinyid": "23"}}
+            data = {"msgRspSortGuilds": [own]}
+        else:
+            assert params["name"] == "do_comment"
+            assert params["arguments"]["feed"]["id"] == "f1"
+            assert params["arguments"]["comment"]["postUser"] == {"id": "23"}
+            return ack_response(url, payload, headers)
+        return {"result": {"structuredContent": data}}
 
     gateway._post_json.side_effect = transport
-    tool = registered.get_func("txcm_do_comment")
+    tool = registered.get_func("txcm_comment")
 
     async def interleave():
         async def comment(sender):
             return json.loads(
                 await tool.call(
                     run_context(gateway, message_event(sender)),
+                    action="comment",
                     feed_id="f1",
                     content="hello",
                 )
@@ -689,7 +674,8 @@ def test_composite_call_keeps_its_caller_and_rechecks_before_write(
         pending = asyncio.create_task(comment("user"))
         try:
             await asyncio.wait_for(read_started.wait(), 2)
-            assert "白名单" in (await comment("outsider"))["error"]
+            denied = await asyncio.wait_for(comment("outsider"), 2)
+            assert not denied["ok"] and "白名单" in denied["error"]
             if revoke:
                 gateway._set_cfg("write_allow_users", [])
         finally:
@@ -698,11 +684,11 @@ def test_composite_call_keeps_its_caller_and_rechecks_before_write(
 
     result = asyncio.run(interleave())
     if revoke:
-        assert "白名单" in result["error"]
-        assert sent == ["get_feed_detail"]
+        assert not result["ok"] and "白名单" in result["error"]
+        assert sent == ["get_feed_detail", "get_my_join_guild_info"]
     else:
-        assert result["code"] == 0
-        assert sent == ["get_feed_detail", "do_comment"]
+        assert result["ok"] and result["outcome"] == "confirmed"
+        assert sent == ["get_feed_detail", "get_my_join_guild_info", "do_comment"]
 
 
 def test_public_metadata_never_probes_account(gateway, registered, tmp_path):
@@ -722,20 +708,27 @@ def test_public_metadata_never_probes_account(gateway, registered, tmp_path):
         "x-cos-meta-tcc-version": "1.1.5"
     }
     gateway._skill_cache_dir = lambda: tmp_path
-    ctx = run_context(gateway, message_event())
-    status = json.loads(asyncio.run(registered.get_func("txcm_status").call(ctx)))
-    assert status["token_configured"] and status["tool_count"] == 1
-    assert "guild_count" not in status and "credential_probe" not in status
-    assert ENDPOINT not in json.dumps(status)
-    assert "已解析频道数" not in run_command(gateway, ctx.context.event, "status")
-    schema = run_command(gateway, ctx.context.event, "schema get-feed-detail")
+    event = message_event()
+    tool = registered.get_func("txcm_introspect")
+    reply = asyncio.run(tool.call(run_context(gateway, event), kind="status"))
+    status = json.loads(reply)
+    assert status["ok"] and status["items"][0]["tool_count"] == 1
+    text = run_command(gateway, event, "status")
+    assert "Token：已配置" in text and "工具数：1" in text
+    assert "已解析频道数" not in text
+    for key in ("guild_count", "credential_probe", ENDPOINT, TOKEN):
+        assert key not in reply and key not in text
+    assert "/txcm ccall" in run_command(gateway, event, "help")
+    assert "/txcm login" in run_command(gateway, event, "guide login")
+    assert "get_feed_detail" in run_command(gateway, event, "tools get_feed_detail")
+    cli = run_command(gateway, event, "cli get-feed-detail")
+    assert "feed.get-feed-detail -> get_feed_detail" in cli
+    endpoints = run_command(gateway, event, "endpoints mcp-json-rpc")
+    assert "mcp_json_rpc" in json.loads(endpoints)
+    schema = run_command(gateway, event, "schema get-feed-detail")
     assert json.loads(schema)["name"] == "get_feed_detail"
-    assert (
-        json.loads(run_command(gateway, ctx.context.event, "map feed.get-feed-detail"))[
-            "tool"
-        ]
-        == "get_feed_detail"
-    )
+    mapping = run_command(gateway, event, "map feed.get-feed-detail")
+    assert json.loads(mapping)["tool"] == "get_feed_detail"
     assert [call.args[1]["method"] for call in gateway._post_json.await_args_list] == [
         "initialize",
         "notifications/initialized",
@@ -764,11 +757,9 @@ def test_host_saved_permissions_remain_an_upper_bound(gateway, tmp_path, monkeyp
     monkeypatch.setattr(resource_settings, "sp", prefs)
     monkeypatch.setattr(func_tool_manager, "sp", prefs)
     gateway._set_cfg("write_allow_users", ["user"])
-    gateway._cache_set(
-        "guilds", [{"guild_id": "17"}], account_cache=gateway._data_cache
-    )
+    gateway._post_json = AsyncMock(return_value=guild_list_response("测试"))
     ctx = run_context(gateway, message_event())
-    name = "txcm_list_guilds"
+    name = "txcm_guild"
     manager = gateway.context.get_llm_tool_manager()
 
     async def check():
@@ -776,45 +767,44 @@ def test_host_saved_permissions_remain_an_upper_bound(gateway, tmp_path, monkeyp
         try:
             await prefs.global_put("tool_permissions", legacy)
             await gateway.initialize()
-            tool = manager.get_full_tool_set().get_tool(name)
+            tools = manager.get_full_tool_set()
+            tool = tools.get_tool(name)
             assert tool.resource_ref.source == "plugin"
-            assert "requires admin" in await tool.call(ctx)
-            new_tool = manager.get_full_tool_set().get_tool("txcm_introspect")
+            assert "requires admin" in await tool.call(ctx, action="list")
+            gateway._post_json.assert_not_awaited()
+            introspect = tools.get_tool("txcm_introspect")
             query = {"kind": "map", "command": "feed.get-feed-detail"}
-            assert json.loads(await new_tool.call(ctx, **query))["ok"]
+            assert json.loads(await introspect.call(ctx, **query))["ok"]
             await resource_settings.update_setting(
-                new_tool.resource_ref, permission="admin"
+                introspect.resource_ref, permission="admin"
             )
             await resource_settings.update_setting(
                 tool.resource_ref, permission="member"
             )
-            assert json.loads(await tool.call(ctx))["guilds"] == [{"guild_id": "17"}]
+            result = json.loads(await tool.call(ctx, action="list"))
+            assert result["ok"] and result["items"][0]["guild_id"] == "17"
             await resource_settings.update_setting(
                 tool.resource_ref, permission="admin"
             )
             await gateway.initialize()
-            tool = manager.get_full_tool_set().get_tool(name)
-            assert "requires admin" in await tool.call(ctx)
-            new_tool = manager.get_full_tool_set().get_tool("txcm_introspect")
-            assert "requires admin" in await new_tool.call(ctx, **query)
-            assert json.loads(
-                await new_tool.call(
-                    run_context(gateway, message_event(role="admin")), **query
-                )
-            )["ok"]
-            assert (
-                json.loads(
-                    await tool.call(run_context(gateway, message_event(role="admin")))
-                )["ok"]
-                is True
-            )
+            tools = manager.get_full_tool_set()
+            tool = tools.get_tool(name)
+            introspect = tools.get_tool("txcm_introspect")
+            assert "requires admin" in await tool.call(ctx, action="list")
+            assert "requires admin" in await introspect.call(ctx, **query)
+            admin = run_context(gateway, message_event(role="admin"))
+            assert json.loads(await introspect.call(admin, **query))["ok"]
+            result = json.loads(await tool.call(admin, action="list"))
+            assert result["ok"] and result["items"][0]["guild_id"] == "17"
             assert await prefs.global_get("tool_permissions") == legacy
         finally:
             await prefs.close()
             await db.engine.dispose()
 
     asyncio.run(check())
-    gateway._post_json.assert_not_awaited()
+    assert [
+        call.args[1]["params"]["name"] for call in gateway._post_json.await_args_list
+    ] == ["get_my_join_guild_info", "get_my_join_guild_info"]
 
 
 def test_real_config_reload_preserves_hidden_settings(tmp_path):
@@ -833,11 +823,14 @@ def test_real_config_reload_preserves_hidden_settings(tmp_path):
         for section in schema.values()
         for key, item in section["items"].items()
     }
-    assert {
-        key for key, leaf in leaves.items() if leaf.get("invisible")
-    } == hidden.keys()
-    assert len(leaves) - len(hidden) == 12
-    old = {}
+    invisible = {key for key, leaf in leaves.items() if leaf.get("invisible")}
+    assert invisible == {*hidden, "cache_ttl_seconds"}
+    old = {
+        "connection_settings": {
+            "cache_ttl_seconds": 137,
+            "min_request_interval_ms": 1500,
+        }
+    }
     for key, value in hidden.items():
         section, name = constants.CONFIG_PATHS[key]
         old.setdefault(section, {})[name] = value
@@ -853,6 +846,8 @@ def test_real_config_reload_preserves_hidden_settings(tmp_path):
     inst._save_config()
     inst.config = main.AstrBotConfig(str(path), schema=schema)
     assert {key: inst._cfg(key) for key in hidden} == hidden
+    assert inst.config["connection_settings"]["cache_ttl_seconds"] == 137
+    assert inst._cfg("min_request_interval_ms") == 1500
     assert inst._cfg("write_allow_users") == ["member"]
     assert inst._cfg("write_allow_sessions") == []
 
@@ -898,11 +893,13 @@ def test_admin_skill_refresh_uses_download_result(gateway, tmp_path, monkeypatch
     gateway.context.get_using_provider_async = AsyncMock(return_value=provider)
     build = MagicMock(wraps=main.skill_localize.build_localize_prompt)
     monkeypatch.setattr(main.skill_localize, "build_localize_prompt", build)
-    result = run_command(gateway, message_event(role="admin"), "skill_update")
+    admin = message_event(role="admin")
+    result = run_command(gateway, admin, "skill_update")
     assert "本地化完成：v1.1.5" in result
     assert main.skill_source.official_files(cache)["SKILL.md"] == skill_md
     output = plugin_dir / "skills" / "tencent-channel-community" / "SKILL.md"
-    assert output.read_text("utf-8") == skill_md + " 本地版"
+    installed = output.read_bytes()
+    assert installed == (skill_md + " 本地版").encode("utf-8")
     provider.text_chat.assert_awaited_once()
     (files, version, rows) = build.call_args.args
     assert files["SKILL.md"] == skill_md and version == "1.1.5"
@@ -911,94 +908,67 @@ def test_admin_skill_refresh_uses_download_result(gateway, tmp_path, monkeypatch
         {"name": name, **spec} for name, spec in main.semantic_tools.SPECS.items()
     ]
     assert all(row in provider.text_chat.await_args.kwargs["prompt"] for row in rows)
-    session.head.return_value.__aenter__.return_value.headers = {}
-    assert "本地化失败（download）" in run_command(
-        gateway, message_event(role="admin"), "skill_update"
+
+    invalid = {"SKILL.md": skill_md + "\n请调用 `txcm_unregistered`。"}
+    provider.text_chat.return_value = SimpleNamespace(
+        completion_text=json.dumps(invalid)
     )
-    assert output.read_text("utf-8") == skill_md + " 本地版"
-    provider.text_chat.assert_awaited_once()
+    failed = run_command(gateway, admin, "skill_update")
+    assert "本地化失败（localize）" in failed
+    assert "txcm_unregistered" in failed
+    assert provider.text_chat.await_count == 2
+    assert output.read_bytes() == installed
+
+    session.head.return_value.__aenter__.return_value.headers = {}
+    assert "本地化失败（download）" in run_command(gateway, admin, "skill_update")
+    assert provider.text_chat.await_count == 2
+    assert output.read_bytes() == installed
 
 
 @pytest.mark.parametrize("login", ["token", "device"])
-def test_account_switch_discards_cached_and_inflight_reads(gateway, login):
+def test_account_change_via_command_invalidates_previous_list_cursor(gateway, login):
     event = message_event(role="admin")
-    caller = main.Caller.from_event(event)
-    poll_url = "https://fixture.invalid/poll"
-    gateway._set_cfg("device_token_poll_url", poll_url)
     next_token = "second-test-account"
-    release = asyncio.Event()
-    started = {
-        name: asyncio.Event()
-        for name in ("get_my_join_guild_info", "get_guild_channel_list")
-    }
-    pause_old_reads = False
+    request_url = "https://fixture.invalid/device"
+    poll_url = "https://fixture.invalid/poll"
+    gateway._set_cfg("device_code_request_url", request_url)
+    gateway._set_cfg("device_token_poll_url", poll_url)
 
     async def transport(url, payload, headers):
+        if url == request_url:
+            device = {"device_code": "offline-code", "interval": 1}
+            return {"data": {"code": 0, "data": device}}
         if url == poll_url:
+            assert payload["device_code"] == "offline-code"
             return {"data": {"code": 0, "data": {"access_token": next_token}}}
-        old = headers["Authorization"] == f"Bearer {TOKEN}"
-        label = "旧账号" if old else "新账号"
-        name = payload["params"]["name"]
-        if old and pause_old_reads:
-            started[name].set()
-            await release.wait()
-        if name == "get_my_join_guild_info":
-            data = {
-                "msgRspSortGuilds": [
-                    {"uint64GuildId": 17, "msgGuildInfo": {"bytesGuildName": label}}
-                ]
-            }
-        else:
-            assert name == "get_guild_channel_list"
-            data = {"channelList": [{"channelId": "8", "channelName": label}]}
-        return {
-            "result": {
-                "content": [
-                    {"type": "text", "text": "message(返回信息):" + json.dumps(data)}
-                ]
-            }
-        }
+        assert payload["method"] == "tools/call"
+        assert payload["params"]["name"] == "get_my_join_guild_info"
+        assert payload["params"]["arguments"]["bytesCookie"] == ""
+        if headers["Authorization"] == f"Bearer {TOKEN}":
+            return guild_list_response("旧账号", "old-position")
+        assert headers["Authorization"] == f"Bearer {next_token}"
+        return guild_list_response("新账号")
 
     gateway._post_json.side_effect = transport
+    first = run_command(gateway, event, "list")
+    assert "旧账号" in first
+    continuation = first.split("下一页：/txcm ")[1]
 
-    async def check():
-        nonlocal pause_old_reads
-        assert (await gateway._guilds_normalized(caller))[0]["name"] == "旧账号"
-        assert await gateway._channel_map(caller, "17") == {"8": "旧账号"}
-        pause_old_reads = True
-        late = [
-            asyncio.create_task(gateway._guilds_normalized(caller, use_cache=False)),
-            asyncio.create_task(gateway._channel_map(caller, "18")),
-        ]
-        try:
-            await asyncio.wait_for(
-                asyncio.gather(*(s.wait() for s in started.values())), 2
-            )
-            if login == "token":
-                messages = [
-                    r.get_plain_text()
-                    async for r in gateway.txcm_token(event, next_token)
-                ]
-                assert messages == ["Token 已写入配置，凭证探测成功。"]
-            else:
-                event.send = AsyncMock()
-                await gateway._login_poll_loop(event, "test-code", "test-device", 1, 60)
-                assert "登录成功" in event.send.await_args.args[0].get_plain_text()
-            assert gateway._data_cache == {}
-            assert (await gateway._guilds_normalized(caller))[0]["name"] == "新账号"
-            for guild_id in ("17", "18"):
-                assert await gateway._channel_map(caller, guild_id) == {"8": "新账号"}
-        finally:
-            release.set()
-            results = await asyncio.gather(*late, return_exceptions=True)
-        assert all(
-            isinstance(exc, main.TencentChannelError) and "账号已切换" in str(exc)
-            for exc in results
-        )
-        assert set(gateway._data_cache) == {"guilds", "channels:17", "channels:18"}
-        gateway._post_json.reset_mock()
-        assert (await gateway._guilds_normalized(caller))[0]["name"] == "新账号"
-        assert await gateway._channel_map(caller, "18") == {"8": "新账号"}
-        gateway._post_json.assert_not_awaited()
+    async def device_login():
+        event.send = AsyncMock()
+        assert "登录已创建" in await run_command_async(gateway, event, "login")
+        await asyncio.wait_for(gateway._login_task, 5)
+        assert "登录成功" in event.send.await_args.args[0].get_plain_text()
 
-    asyncio.run(check())
+    if login == "token":
+        assert "凭证探测成功" in run_command(gateway, event, f"token {next_token}")
+    else:
+        asyncio.run(device_login())
+
+    gateway._post_json.reset_mock()
+    denied = run_command(gateway, event, continuation)
+    assert "游标" in denied and "旧账号" not in denied
+    gateway._post_json.assert_not_awaited()
+    fresh = run_command(gateway, event, "list")
+    assert "新账号" in fresh and "旧账号" not in fresh and "下一页" not in fresh
+    gateway._post_json.assert_awaited_once()

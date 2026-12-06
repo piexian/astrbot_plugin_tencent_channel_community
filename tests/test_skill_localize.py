@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import json
 import pathlib
+import re
 import sys
 
 import pytest
@@ -27,7 +28,7 @@ FEED_MD = "# feed 用法"
 def test_parse_accepts_json_and_filters_paths():
     text = json.dumps(
         {
-            "SKILL.md": SKILL_MD,
+            "SKILL.md": SKILL_MD + r" 使用 __txcm\_search__ 查询。",
             "references/feed-reference.md": FEED_MD,
             "evil/../path": "x",
             "references/unknown.md": "y",
@@ -35,6 +36,33 @@ def test_parse_accepts_json_and_filters_paths():
     )
     payload = skill_localize.parse_localized_payload(text)
     assert set(payload) == {"SKILL.md", "references/feed-reference.md"}
+
+
+def test_parse_accepts_bundled_skill_and_official_references():
+    bundled = PLUGIN_DIR / "skills" / skill_localize.SKILL_DIR_NAME
+    files = {
+        path: (bundled / path).read_text("utf-8")
+        for path in skill_localize.ALLOWED_OUTPUT_PATHS
+    }
+    assert skill_localize.parse_localized_payload(json.dumps(files)) == files
+
+
+@pytest.mark.parametrize("path", sorted(skill_localize.ALLOWED_OUTPUT_PATHS))
+def test_unknown_tool_in_any_generated_file_keeps_installed_skill(tmp_path, path):
+    installed = {"SKILL.md": SKILL_MD, "references/feed-reference.md": FEED_MD}
+    skill_dir = skill_localize.write_localized_skill(tmp_path, installed)
+    files = {"SKILL.md": SKILL_MD + "\n新版使用 txcm_search。"}
+    files[path] = files.get(path, "") + r"请调用__txcm\_search_v2__查询。"
+
+    with pytest.raises(ValueError, match="txcm_search_v2") as error:
+        payload = skill_localize.parse_localized_payload(json.dumps(files))
+        skill_localize.write_localized_skill(tmp_path, payload)
+
+    assert path in str(error.value)
+    assert {
+        p.relative_to(skill_dir).as_posix(): p.read_text("utf-8")
+        for p in skill_dir.rglob("*.md")
+    } == installed
 
 
 def test_parse_strips_code_fence_and_rejects_missing_skill_md():
@@ -96,11 +124,15 @@ def test_prompt_keeps_registered_catalog_separate_from_official_cli_examples():
     assert source == official and "publish_feed" not in rules
     assert "官方版本：2.0.0" in rules and "白名单" in rules
     assert "\n".join(rows) in rules
-    assert "迁移" in rules and "enable_high_risk_tools" in rules
+    assert set(re.findall(r"\btxcm_[\w-]+", rules, re.ASCII)) == set(tools.SPECS)
+    assert '"scope":"ask"' in rules and "enable_high_risk_tools" in rules
     assert "130001" in rules and "outcome=unknown" in rules
 
 
-@pytest.mark.parametrize("rows", [[], ["feed.publish-feed -> publish_feed"]])
-def test_missing_semantic_catalog_does_not_fall_back_to_cli_mapping(rows):
+@pytest.mark.parametrize(
+    "rows",
+    [[], ["feed.publish-feed -> publish_feed"], ['{"name":"txcm_unregistered"}']],
+)
+def test_localization_requires_a_registered_semantic_catalog(rows):
     with pytest.raises(ValueError):
         skill_localize.build_localize_prompt({"SKILL.md": "官方原文"}, "1.1.5", rows)

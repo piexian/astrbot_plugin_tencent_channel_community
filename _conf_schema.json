@@ -54,9 +54,10 @@
         }
       },
       "cache_ttl_seconds": {
+        "invisible": true,
         "type": "int",
-        "description": "数据缓存有效期（秒）",
-        "hint": "频道列表 / 版块列表等低频数据的缓存时间；0 表示不缓存",
+        "description": "旧版本数据缓存有效期（秒）",
+        "hint": "仅供旧版本使用，当前版本不缓存频道或版块列表。",
         "default": 300,
         "slider": {
           "min": 0,
