@@ -1,190 +1,108 @@
-"""插件踩坑附录：内置的腾讯频道使用规则文本（``/txcm guide`` 的数据源）。
-
-按主题拆段：topic 命中则只返回该段，未命中（或为空）时按 ``_DEFAULT_TOPIC_ORDER``
-拼成一份完整说明。这些规则来自对上游 CLI / 官方 Skill 的实测结论，
-改动前请先确认真实行为，不要凭文档推测。
-"""
+"""/txcm guide 的语义工具用法和权限说明。"""
 
 from __future__ import annotations
 
 SECTIONS: dict[str, str] = {
-    "risk": (
-        "风险规则：del_feed、delete_channel、kick_guild_member、leave_guild、"
-        "modify_member_shut_up、do_comment(type=0/2 删除)、do_reply(type=0/2 删除)、"
-        "remove-admin(change_role_member 移除管理员)、deal_notice 等高风险工具默认禁用。"
-        "写操作需要 enable_write_tools，高风险操作还需要 enable_high_risk_tools。"
-        "管理员权限由 AstrBot 的指令和工具权限配置控制。"
-    ),
     "login": (
-        "登录规则：MCP 调用使用 QQ AI Connect Token，Token 统一放在 URL query"
-        "（?token=）上鉴权；只有 tools/call 需要额外附加 HTTP Header "
-        "Authorization: Bearer <token>（oidb 登录态），而 initialize / tools/list "
-        "附加该头反而会报 8011 'api info not exist'。initialize 之后会补发 "
-        "notifications/initialized 通知，并对频率限制、超时、连接失败、oidb 登录态抖动"
-        "这类瞬时故障自动重试；但 api info not exist / 130001 属工具或接口不存在，不重试。/txcm token 可写入 Token；/txcm login 会直接请求腾讯连接设备"
-        "授权端点，发送二维码/授权链接并自动轮询回写 Token。"
-        "重试后仍报 8011 或'未登录'时，需重新 /txcm login 或 /txcm token。"
+        '连接：用 txcm_introspect {"kind":"status"} 查看公共状态。需要授权时由管理员执行 /txcm login；'
+        "/txcm token 和 /txcm skill_update 也仅限管理员。只有官方资料下载、本地化并写入成功才算更新技能。"
+    ),
+    "risk": (
+        "权限：公共元信息不需要插件白名单。账号可见的频道、帖子和成员只给 AstrBot 管理员或插件白名单；"
+        "账号通知、私信会话和历史仅管理员可读。普通写要求交互身份、管理员或白名单，以及 enable_write_tools。"
+        "标记通知已读和给账号本人发通知还要求管理员。删帖、删版块、删评论或回复（含自删）、退出频道、处理申请、"
+        "踢人、禁言或解禁、从角色移除成员、授予或撤销频道管理员均为高风险：仅管理员可做，"
+        "且须同时开启 enable_write_tools 和 enable_high_risk_tools。角色批次按最高风险校验。"
+        "两个开关默认关闭；定时或后台唤醒不能写。插件白名单不能放宽宿主权限。"
     ),
     "guild": (
-        "频道管理：先用 txcm_list_guilds 获取当前账号频道；需要具体工具参数时，"
-        "先调用 txcm_get_tool_schema，再用 txcm_call_tool 调用原始 MCP 工具。"
-        "频道号（如 pd20589127）是展示标识，不能当作 guild_id 使用；"
-        "获取 guild_id 可通过 get_share_info 解析分享链接或从 get_my_join_guild_info 提取。"
-    ),
-    "member": (
-        "成员操作：@用户前必须先 guild_member_search 或 get_guild_member_list 查到 tiny_id，"
-        "填入 at_users（id=tiny_id, nick=昵称），严禁用昵称或 QQ 号猜测（QQ 号≤10位，tiny_id>10位）。"
-        "禁言 time_stamp 必须传绝对 Unix 时间戳（当前时间+时长秒数），0=立即解禁。"
-        "禁言、踢人、移除管理员属于高风险操作。"
-        "get-user-info 传参：{} 查自己全局资料，{guild_id} 查自己在频道内资料，"
-        "{guild_id, tiny_id} 查他人在频道内资料。"
-    ),
-    "feed": (
-        "帖子操作：浏览、详情、评论列表通常是读操作；发帖、改帖、删帖、评论、回复、"
-        "置顶、精华、移动帖子属于写操作，其中删帖和评论/回复删除属于高风险操作。"
-        "get-guild-feeds 必须传 get_type（1=热门 2=最新），翻页保持相同 get_type。"
-        "search-guild-feeds 只能搜索已加入频道，未加入返回 retCode=130000。"
-        "do-comment/do-reply 返回 retCode=20006 表示需先加入频道才能互动。"
-    ),
-    "notification": (
-        "通知操作：处理加入申请、私信回复等需要先读取通知列表并保留通知上下文字段。"
-        "deal_notice 属于高风险操作，默认禁用。"
-        "注意：CLI 的 --ref 通知编号机制依赖 CLI 本地通知存储，插件侧无法复刻；"
-        "插件调用 do_comment/do_reply/push_group_normal_dm_msg/deal_notice 时需手动传入 "
-        "feed_id/comment_id/tiny_id 等参数，不支持编号自动填充。"
-    ),
-    "cli": (
-        "CLI 对齐：/txcm cli 可列出 tencent-channel-cli 命令与 MCP tool 映射；"
-        "/txcm map <domain.action> 查看单条映射；/txcm ccall <domain.action> <JSON> "
-        "按 CLI 命令名定位 MCP tool。ccall 的 JSON 参数仍需使用 MCP schema。"
-    ),
-    "endpoint": (
-        "端点规则：登录走 connect.qq.com 设备码接口；业务能力统一走 graph.qq.com MCP "
-        "JSON-RPC tools/call；媒体上传会先 apply_media_upload 再访问动态 sliceupload 地址。"
-    ),
-    "media": (
-        "媒体上传：CLI 会先 apply_media_upload 获取 uploadRsp.upload_addrs，再用内部二进制"
-        "分片协议 POST 到 http://<host>:<port>/sliceupload，最后 apply_media_upload_status_sync。"
-        "当前插件暴露这些 MCP 原子工具，但不复刻 sliceupload 二进制编码。"
-    ),
-    "shortcut": (
-        "快捷命令：quick-publish、search-and-comment、delete-and-mute、search-and-join、"
-        "latest-feeds-detail、hot-feeds-detail 是 CLI 本地多步交互流程（--resume-id 状态机）。"
-        "插件侧不维护 resume 状态，需用原子工具组合执行："
-        "quick-publish → get_my_join_guild_info + get_guild_channel_list + publish_feed；"
-        "search-and-comment → get_search_guild_feed + do_comment；"
-        "delete-and-mute → get_search_guild_feed + del_feed + modify_member_shut_up；"
-        "search-and-join → search_guild_content + join_guild；"
-        "latest/hot-feeds-detail → get_guild_feeds + get_feed_detail。"
-    ),
-    "pagination": (
-        "翻页规则：翻页时严格用上次返回的字段名和值原样传回，不要跨命令复用翻页令牌。"
-        "字段名差异：get-guild-feeds 用 feed_attach_info；"
-        "get-channel-timeline-feeds 用 feed_attch_info（少个 a）；"
-        "get-feed-comments/get-notices/get-next-page-replies 用 attach_info；"
-        "search-guild-feeds 用 cookie（CLI flag 为 --next-page-cookie）。"
-        "get-next-page-replies 首次 attach_info 从 get-feed-comments 的评论对象获取。"
-    ),
-    "markdown": (
-        "Markdown 发帖规则：--content 是纯文本模式，后端不渲染 Markdown；"
-        "内容含 Markdown 语法时必须用 --markdown-content（后端设置 is_markdown=true）。"
-        "两者互斥不可同传。纯文本帖子不接受 --markdown-content，Markdown 帖子不接受 --content。"
-        "alter-feed 编辑 Markdown 帖子时必须用 --markdown-content，否则报错。"
-        "短贴（feed_type=1）的 --markdown-content 中禁止嵌入媒体语法（图片/视频），"
-        "图片/视频必须通过 --image/--video 传入。"
-    ),
-    "inline": (
-        "内联链接与@语法：发帖/评论/回复支持在 content 中内联写入。"
-        "链接语法 [显示文字](https://url)；@语法 @[昵称](tinyid)，tinyid 通常>10位数字。"
-        "Markdown 模式 @语法不同：[@昵称](mqqapi://markdown/mention?at_type=1&at_tinyid=<tinyid>)，"
-        "Markdown 模式下传 --at-user 会被拦截。"
-        "独立参数 --link url|显示文字、--at-user tinyid:昵称 可多次指定，追加在正文末尾。"
-        "禁止在 content 中拼入裸 URL，裸 URL 在帖子里原样显示为纯文本不可点击。"
-    ),
-    "feed_type": (
-        "帖子类型规则：feed_type=1 短贴（≤1000加权字，无标题，支持话题标签）；"
-        "feed_type=2 长贴（>1000加权字，需标题，不支持话题标签）。"
-        "加权字：中文/中文标点=1字，英文/数字/半角=0.5字。"
-        "长贴传入话题参数会被 CLI 直接报错拦截。"
-        "数量限制：短贴≤1000字/≤18图/≤1视频；长贴≤10000字/≤50图/≤5视频；评论回复≤1图。"
-        "alter-feed 不接受 feed_type，帖子类型从原帖自动继承。"
-    ),
-    "alter_feed": (
-        "编辑帖子规则：alter-feed 默认保留原帖所有图片/视频并追加新增内容。"
-        "要替换时必须先清除：--clear-images 清除原图，--clear-videos 清除原视频，可连用 --image/--video。"
-        "alter-feed 不接受 feed_type 参数。已有 CDN URL 时用 images 字段，每项字段名为 url 不是 picUrl。"
-    ),
-    "del_reply": (
-        "删除回复必填字段：do-reply 删除（type=0/2）除 reply_id 外还需："
-        "replier_id、feed_id、feed_author_id、feed_create_time、comment_id、"
-        "comment_author_id、comment_create_time、guild_id、channel_id。"
-        "do-comment 删除（type=0/2）和 do-reply 删除均为高风险，需 --yes。"
+        '频道：txcm_guild {"action":"list"} 列出已加入的频道；指定 guild 后，用 info、channels、join_setting 查资料、版块或加入设置。'
+        "guild 支持真实 ID、展示号或完整名称。txcm_guild_edit 的 update 至少传 new_name 或 new_profile；number 需要 new_number。"
+        "txcm_channel_edit 的 create 用 new_name 创建论坛版块，rename 用 channel 和 new_name，delete 只指定 channel。重名时用真实 ID。"
     ),
     "join_guild": (
-        "加入频道规则：join-guild 内部自动预检加入设置。7种 JoinGuildType："
-        "1=DIRECT 直接加入；2=ADMIN_AUDIT 需向用户收集 join_guild_comment 后再调用；"
-        "4/5=QUESTION 需收集答案填入 join_guild_comment；"
-        "6=MULTI_QUESTION 需 join_guild_answers(JSON数组)；7=QUIZ 需 join_guild_answers(JSON)。"
-        "收到 need_verification 必须先展示问题给用户收集答案后才能再次调用，禁止编造答案。"
-        "update-join-guild-setting：后3种高级类型（QUESTION/MULTI_QUESTION/QUIZ）需 stdin JSON 传 setting 对象。"
+        "加入与退出：txcm_membership 的 action=join 只接收真实频道 ID（guild）。收到 need_verification 时，"
+        "先向用户收集附言或单题答案填 comment，多题或测验用 answers 逐项填写 question 和 answer。"
+        "action=leave 退出已加入的频道。修改加入条件用 txcm_guild_edit 的 action=join_setting、guild、join_type；"
+        "问答审核或多题验证填 questions，测验填 quiz。"
     ),
-    "dm": (
-        "频道私信规则：push-group-dm-msg 两种模式："
-        "模式1（主动发私信）：先 guild_member_search 查 tiny_id，再传 peer_tiny_id + source_guild_id + text。"
-        "source_guild_id 是发送者所在来源频道，不是目标用户所在频道。"
-        "模式2（回复私信通知）：CLI 用 --ref 编号自动填充，插件侧需手动传 peer_tiny_id + source_guild_id。"
-        "限制：对方未回复前只能发1条（retCode=100707）。严禁未获用户同意批量发送。"
+    "member": (
+        '成员：txcm_members {"action":"search","guild":"name:读书会","keyword":"小林"} 查真实 tiny_id。'
+        "list 需要 guild；info 省略 tiny_id 查绑定账号。txcm_moderate 的 mute 传 guild、tiny_id、duration_seconds（时长秒数），"
+        "unmute 不传时长；kick 用 tiny_ids，可选 blacklist，仅踢一人时可选 revoke。"
+        "txcm_role 的 create 用 guild、new_name，update 再传 role_id；add/remove 用 changes，每项含 role_id、tiny_ids。"
+        '管理员身份组的 role_id 是字符串 "2"。'
+    ),
+    "feed": (
+        '查帖：txcm_search {"scope":"feeds","guild":"name:读书会","query":"活动"} 搜频道内帖子。'
+        "跨频道用 scope=global；语义搜索用 scope=semantic，只有实际返回 130001 才提示当前不可用。"
+        "txcm_feeds 传 guild 看主页（默认 hot），另传 channel 看版块（默认 latest，也可 replied）。"
+        "txcm_feed 的 action=detail/comments/replies 都需要 feed_id，回复页还要 comment_id。"
+    ),
+    "markdown": (
+        "发帖与编辑：txcm_publish 的 action=publish 需要 guild、channel 和正文。纯文本用 content，Markdown 用 markdown_content，"
+        "两者互斥。新帖有 title 为长帖，发 Markdown 新帖必须有 title。action=edit 指定自己的 feed_id 和新标题或正文，"
+        "保留原帖类型、正文格式及媒体；不能无损保留时停止。插件不上传本地文件，也不接受 CLI 的附件或提及参数。"
+    ),
+    "del_reply": (
+        "评论与点赞：txcm_comment 的 action=comment 需要 feed_id 和 content；reply 还需 comment_id，可用 reply_id 回复指定回复。"
+        "delete_own 或 delete_admin 传 feed_id、comment_id；要删回复时再传 reply_id。管理删除回复还要求绑定账号是帖主。"
+        "txcm_react 的 like/unlike 指定 feed_id 和 target（feed、comment 或 reply）；目标为回复时同时提供 comment_id、reply_id。"
+    ),
+    "feed_admin": (
+        "帖子管理：txcm_feed_admin 需要 feed_id；action 可选 delete、pin、unpin、essence、unessence、push、move。"
+        "置顶针对频道，push 推送已有精华帖；move 还需同频道的目标版块 target_channel。"
     ),
     "share_url": (
-        "分享链接规则：帖子列表不自动补取短链，需调 get_feed_share_url。"
-        "get-feed-detail/publish-feed/alter-feed 自动补取帖子短链。"
-        "帖子分享用 get_feed_share_url，频道分享用 get_guild_share_url。"
-        "get_share_info 仅限 pd.qq.com 域名链接解析。"
-        "输出 URL 时用 <链接> 包裹，不用 markdown 语法。"
+        "分享：txcm_share 的 action=guild 用 guild，action=feed 用 feed_id，action=resolve 用 pd.qq.com 链接 url。"
+        "原帖缺少可用分享信息时，不能自行拼造链接。"
+    ),
+    "notification": (
+        "通知仅限管理员。txcm_notice 的 action=interactions/system/digest 分别读互动、系统通知和摘要。"
+        "mark_read 传 scope、business_type（摘要业务类型去掉 BUSINESS_TYPE_ 前缀并转小写）及毫秒时间戳字符串 read_timestamp_ms；"
+        "scope=guild 另传 guild_id，global 不带频道 ID。deal 用系统通知的原始 notice_id 和 decision=agree/refuse。"
+        "mark_read 需要写开关，deal 需要两个写开关。读取通知不会将其标为已读；插件不订阅通知，也不使用 CLI 本地编号。"
+    ),
+    "dm": (
+        "私信：仅管理员可用 txcm_message 的 action=sessions 列会话，或用 history 读取历史。history 传该会话的 guild_id、channel_id、begin_seq、end_seq，"
+        "序号用十进制字符串。send 需要发件人所在的 source_guild_id、收件人的 peer_tiny_id 和 text；不要把私信会话 ID 当来源频道。"
+        "send 是普通写，不授予读取收件箱的权限。notify_self 用 text 通知绑定账号本人，需要管理员和写开关。"
+    ),
+    "pagination": (
+        "分页：next 非空时，用原查询参数把 next 作为 cursor；不要跨账号、用户、会话或目标复用账号游标。"
+        "评论页的 next 只翻评论；从某条评论的回复预览继续时，用它的 reply_cursor。total 为 null 表示总数未知。"
+    ),
+    "cli": (
+        "协议参考：txcm_introspect 用 kind 选择 status、tools、schema、cli、map 或 endpoints。"
+        "tools/cli 可用 query 筛选，schema 传网关 tool_name，map 传 CLI command，endpoints 可传 topic。"
+        "网关目录和官方 CLI 协议资料不能作为 AstrBot 调用步骤。"
     ),
     "error_codes": (
-        "错误码表：8011=鉴权失败需重新登录；153=频率限制需等待约70秒后重试；"
-        "20047=频道需先加入才能浏览；130000=搜索失败（未加入该频道）；"
-        "20006=需加入频道后才能互动（评论/回复）；100707=私信限制（对方未回复前只能发1条）。"
-        "鉴权失败时引导 /txcm login 或 /txcm token 重新写入凭证。"
+        "结果：先看 ok 和 error。151 表示登录态验证失败；153 表示限流。只读查询可稍后重试。"
+        "写入返回 outcome=unknown 表示结果待核实；先查目标状态，不要自动重发或报告成功。"
+    ),
+    "migration": (
+        "迁移：旧 txcm_ask_channel 用 guild、question 和可选 limit 搜帖、按相关度选帖，再读取并排序评论，返回带作者和时间的回答素材。"
+        "txcm_call_tool 和 txcm_call_cli_command 仅保留给管理员，不能绕过目标工具的授权。"
+        "新工具不可见时，由管理员按新名称检查宿主的工具启用状态和权限。"
     ),
 }
 
-# 未指定 topic 时的拼接顺序：先讲怎么登录/有什么风险，再讲具体命令族。
-_DEFAULT_TOPIC_ORDER = (
-    "login",
-    "risk",
-    "error_codes",
-    "cli",
-    "endpoint",
-    "media",
-    "guild",
-    "member",
-    "feed",
-    "feed_type",
-    "markdown",
-    "inline",
-    "pagination",
-    "alter_feed",
-    "del_reply",
-    "join_guild",
-    "dm",
-    "share_url",
-    "notification",
-    "shortcut",
-)
+_DEFAULT_TOPIC_ORDER = tuple(SECTIONS)
+_TOPIC_ALIASES = {
+    "endpoint": "cli",
+    "media": "markdown",
+    "inline": "markdown",
+    "feed_type": "markdown",
+    "alter_feed": "markdown",
+    "shortcut": "migration",
+}
 
 
 def skill_guide_text(topic: str = "") -> str:
-    """按主题返回内置使用规则文本。
-
-    Args:
-        topic: 主题名（``SECTIONS`` 的键），为空或不认识时返回完整说明。
-
-    Returns:
-        规则文本。
-    """
+    """按主题返回使用规则；未指定或无法识别主题时返回全文。"""
     key = str(topic or "").strip().lower()
+    key = _TOPIC_ALIASES.get(key, key)
     if key in SECTIONS:
         return SECTIONS[key]
     return "\n".join(SECTIONS[name] for name in _DEFAULT_TOPIC_ORDER)

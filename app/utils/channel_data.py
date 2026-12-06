@@ -758,19 +758,21 @@ def normalize_channel(raw: Any) -> dict[str, Any]:
     }
 
 
-def _feed_channel_id(raw: dict[str, Any]) -> str:
-    """从帖子结构里挖出子频道 id（不同接口埋点不同）。"""
-    direct = _lookup(raw, "channelId", "channel_id")
-    if direct:
-        return str(direct)
+def _feed_route(raw: dict[str, Any], key: str, *aliases: str) -> str:
+    """从帖子的频道标识读取路由，不把帖子或作者的 id 当作频道 ID。"""
+    info = raw.get("channelInfo")
     share = raw.get("share")
+    signs = [raw, info.get("sign") if isinstance(info, dict) else None]
     if isinstance(share, dict):
-        for key in ("channelShareInfo", "feedShareInfo"):
-            node = share.get(key)
+        for field in ("channelShareInfo", "feedShareInfo"):
+            node = share.get(field)
             if isinstance(node, dict):
-                sign = node.get("channelSign")
-                if isinstance(sign, dict) and sign.get("channelId"):
-                    return str(sign["channelId"])
+                signs.append(node.get("channelSign"))
+    for sign in signs:
+        if isinstance(sign, dict):
+            for field in (key, *aliases):
+                if sign.get(field):
+                    return str(sign[field])
     return ""
 
 
@@ -793,14 +795,19 @@ def normalize_feed(raw: Any) -> dict[str, Any]:
     content = first_text(_lookup(raw, "content", "contents", "feedContent"))
     return {
         "feed_id": str(_lookup(raw, "id", "feedId", "feed_id") or ""),
-        "guild_id": str(_lookup(raw, *GUILD_ID_KEYS) or ""),
-        "channel_id": _feed_channel_id(raw),
+        "guild_id": _feed_route(raw, "guildId", "uint64GuildId", "guild_id"),
+        "channel_id": _feed_route(raw, "channelId", "channel_id"),
         "title": title.strip(),
         "content": content.strip(),
         "author": str(
             poster.get("nick") or _lookup(raw, "nickName", "nick", "author") or ""
         ),
-        "author_id": str(poster.get("tinyId") or _lookup(raw, "tinyId") or ""),
+        "author_id": str(
+            poster.get("id")
+            or poster.get("tinyId")
+            or _lookup(raw, "authorId", "tinyId")
+            or ""
+        ),
         "create_time": as_int(_lookup(raw, "createTime", "create_time")),
         "comment_count": as_int(
             _lookup(raw, "commentCount", "comment_count", "totalCommentCount")
@@ -833,7 +840,7 @@ def normalize_comment(raw: Any) -> dict[str, Any]:
         parsed = CommentContent(body=first_text(raw_content))
     return {
         "author": str(author.get("nick") or _lookup(raw, "nickName") or ""),
-        "author_id": str(author.get("tinyId") or ""),
+        "author_id": str(author.get("id") or author.get("tinyId") or ""),
         "content": parsed.body.strip(),
         "location": parsed.location,
         "faces": parsed.faces,

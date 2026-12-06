@@ -7,6 +7,8 @@ import json
 import pathlib
 import sys
 
+import pytest
+
 PLUGIN_DIR = pathlib.Path(__file__).resolve().parents[1]
 if str(PLUGIN_DIR.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_DIR.parent))
@@ -60,12 +62,45 @@ def test_write_localized_skill_replaces_atomically(tmp_path):
     assert skill_localize.localized_skill_version(tmp_path / "none") is None
 
 
-def test_build_prompt_contains_rules_mapping_and_official_text():
-    prompt = skill_localize.build_localize_prompt(
-        {"SKILL.md": "官方原文"}, "1.1.5", ["feed.publish-feed -> publish_feed"]
-    )
-    assert "get_share_url" in prompt  # P1 修正规则
-    assert "modify_member_shut_up" in prompt  # P1 风险分级规则
-    assert "feed.publish-feed -> publish_feed" in prompt
-    assert "官方原文" in prompt
-    assert "1.1.5" in prompt
+def test_failed_switch_restores_previous_skill_directory(tmp_path, monkeypatch):
+    old = {"SKILL.md": SKILL_MD, "references/feed-reference.md": FEED_MD}
+    skill_dir = skill_localize.write_localized_skill(tmp_path, old)
+    new_md = SKILL_MD.replace("1.1.5", "2.0.0")
+    rename = pathlib.Path.rename
+
+    def fail_switch(source, target):
+        if target == skill_dir and source.name.endswith(".tmp"):
+            assert (source / "SKILL.md").read_text("utf-8") == new_md
+            raise OSError("模拟换入失败")
+        return rename(source, target)
+
+    monkeypatch.setattr(pathlib.Path, "rename", fail_switch)
+    with pytest.raises(OSError, match="模拟换入失败"):
+        skill_localize.write_localized_skill(
+            tmp_path, {"SKILL.md": new_md, "references/manage-member.md": "新版"}
+        )
+    assert {
+        p.relative_to(skill_dir).as_posix(): p.read_text("utf-8")
+        for p in skill_dir.rglob("*")
+        if p.is_file()
+    } == old
+    assert skill_localize.localized_skill_version(tmp_path) == "1.1.5"
+
+
+def test_prompt_keeps_registered_catalog_separate_from_official_cli_examples():
+    tools = importlib.import_module(f"{PLUGIN_DIR.name}.app.services.semantic_tools")
+    rows = tools.catalog_rows()
+    official = "请用 tencent-channel-cli 管理频道：feed.publish-feed -> publish_feed。"
+    prompt = skill_localize.build_localize_prompt({"SKILL.md": official}, "2.0.0", rows)
+    rules, source = prompt.split("===== SKILL.md =====\n")
+    assert source == official and "publish_feed" not in rules
+    assert "官方版本：2.0.0" in rules and "白名单" in rules
+    assert "\n".join(rows) in rules
+    assert "迁移" in rules and "enable_high_risk_tools" in rules
+    assert "130001" in rules and "outcome=unknown" in rules
+
+
+@pytest.mark.parametrize("rows", [[], ["feed.publish-feed -> publish_feed"]])
+def test_missing_semantic_catalog_does_not_fall_back_to_cli_mapping(rows):
+    with pytest.raises(ValueError):
+        skill_localize.build_localize_prompt({"SKILL.md": "官方原文"}, "1.1.5", rows)

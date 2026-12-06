@@ -323,7 +323,7 @@ CLI_COMMANDS: dict[str, dict[str, Any]] = {
     "manage.add-admin": {
         "tool": "change_role_member",
         "group": "write",
-        "risk": "write",
+        "risk": "high-risk-write",
         "description": "设置超级管理员",
         "note": "CLI 使用 change_role_member 并写死超级管理员 roleId=2。",
     },

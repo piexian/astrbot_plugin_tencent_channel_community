@@ -19,6 +19,7 @@
     "hint": "tencent-channel-cli 接口和请求参数",
     "items": {
       "mcp_endpoint": {
+        "invisible": true,
         "type": "string",
         "description": "MCP Endpoint",
         "hint": "默认使用 tencent-channel-cli 同源 MCP 接口",
@@ -82,7 +83,24 @@
         "hint": "删帖、踢人、禁言、退频道、处理系统通知等操作默认关闭",
         "default": false
       },
+      "write_allow_users": {
+        "type": "list",
+        "_special": "sender_id",
+        "items": {"type": "string"},
+        "description": "授权用户 ID",
+        "hint": "允许读取账号频道数据和执行已启用的普通写操作；不同平台上的同一用户 ID 都会匹配。",
+        "default": []
+      },
+      "write_allow_sessions": {
+        "type": "list",
+        "_special": "umo",
+        "items": {"type": "string"},
+        "description": "授权会话 UMO",
+        "hint": "精确匹配整个会话；授权群会话后，群内所有人都可读取账号频道数据和执行已启用的普通写操作。",
+        "default": []
+      },
       "cache_tool_schema": {
+        "invisible": true,
         "type": "bool",
         "description": "缓存工具 schema",
         "hint": "开启后 tools/list 结果会在插件运行期间缓存",
@@ -103,12 +121,14 @@
     "hint": "默认使用官方 CLI 同源的腾讯连接设备授权接口，/txcm login 会自动轮询",
     "items": {
       "device_code_request_url": {
+        "invisible": true,
         "type": "string",
         "description": "设备码申请端点",
         "hint": "默认对应 CLI 的 RequestDeviceCode",
         "default": "https://connect.qq.com/http2rpc/gotrpc/noauth/trpc.group_pro.open_developer_console.OpenDeveloperConsoleV2Trpc/RequestDeviceCode"
       },
       "device_token_poll_url": {
+        "invisible": true,
         "type": "string",
         "description": "设备码轮询端点",
         "hint": "默认对应 CLI 的 PollDeviceToken",
@@ -137,6 +157,7 @@
         }
       },
       "login_request_payload_json": {
+        "invisible": true,
         "type": "text",
         "description": "设备码申请额外请求体",
         "hint": "JSON object。通常保持 {}，插件会自动补充合法 UUID device_id",
@@ -146,6 +167,7 @@
         "editor_theme": "vs-dark"
       },
       "login_poll_payload_json": {
+        "invisible": true,
         "type": "text",
         "description": "设备码轮询额外请求体",
         "hint": "JSON object。通常保持 {}，插件会自动补充 device_code 和 device_id",

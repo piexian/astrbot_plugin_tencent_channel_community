@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import asyncio
 import base64
 import datetime
@@ -10,7 +8,7 @@ from typing import Any
 
 import aiohttp
 import astrbot.api.message_components as Comp
-from astrbot.api import AstrBotConfig, logger, sp
+from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
 from astrbot.api.star import Context, Star
 from astrbot.core.star.filter.command import GreedyStr
@@ -19,18 +17,19 @@ from .app.core.constants import (
     CONFIG_DEFAULTS,
     CONFIG_PATHS,
     DEFAULT_GUILD_LIST_ARGUMENTS,
+    DEFAULT_MCP_ENDPOINT,
     PLUGIN_NAME,
-    TXCM_LLM_TOOL_NAMES,
     UNAVAILABLE_TOOLS,
 )
-from .app.core.errors import TencentChannelError
+from .app.core.errors import TencentChannelError, WriteOutcomeUnknown
+from .app.core.permissions import Access, Caller, tool_access
 from .app.models.cli_reference import CLI_COMMANDS, ENDPOINT_GUIDE
 from .app.models.skill_guide import skill_guide_text
-from .app.services import skill_localize, skill_source
+from .app.services import semantic_tools, skill_localize, skill_source
 from .app.services.device_login import DeviceLoginMixin
 from .app.services.mcp_client import McpClientMixin
 from .app.utils import channel_data as cdata
-from .app.utils import mcp_protocol
+from .app.utils import mcp_protocol, tool_result
 from .tools import TencentChannelFunctionTool
 from .tools.schema import (
     boolean_param,
@@ -40,11 +39,46 @@ from .tools.schema import (
 )
 
 
-def _json_dumps(data: Any, limit: int = 4000) -> str:
-    text = json.dumps(data, ensure_ascii=False, indent=2)
+def _json_dumps(
+    data: Any,
+    limit: int = 4000,
+    *,
+    next_tool: str = "",
+    arguments: dict | None = None,
+    confirmed: dict | None = None,
+) -> str:
+    text = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False)
     if len(text) <= limit:
         return text
-    return text[:limit] + "\n... 已截断 ..."
+    if confirmed is not None:
+        receipt = confirmed.get("structured") or confirmed.get("message")
+        result = tool_result.page(
+            [] if receipt is None else [receipt],
+            outcome="confirmed",
+            note="写入已确认，请勿重发。",
+        )
+    elif next_tool:
+        result = tool_result.error(
+            f"旧接口结果过长，请改用 {next_tool}，返回 next 时将它作为 cursor 续读。",
+            next_call={"name": next_tool, "arguments": arguments or {}},
+        )
+    else:
+        result = (
+            data
+            if isinstance(data, dict)
+            else tool_result.error("旧接口结果过长，请缩小查询范围。")
+        )
+    return tool_result.serialize(result, max_chars=limit)
+
+
+def _dump_mcp_result(
+    name: str, arguments: dict, result: dict, mapping: dict | None = None
+) -> str:
+    access = tool_access(mcp_protocol.normalize_tool_name(name), arguments)
+    return _json_dumps(
+        {"mapping": mapping, "result": result} if mapping is not None else result,
+        confirmed=result if access in (Access.WRITE, Access.HIGH_RISK) else None,
+    )
 
 
 def _format_timestamp(value: Any) -> str:
@@ -70,6 +104,7 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
         self._session: aiohttp.ClientSession | None = None
         self._server_info: dict[str, Any] | None = None
         self._tool_cache: list[dict[str, Any]] | None = None
+        self._schema_snapshots: dict[str, tuple[float, str]] = {}
         self._login_task: asyncio.Task | None = None
         self._throttle_lock = asyncio.Lock()
         self._last_call_at = 0.0
@@ -213,7 +248,7 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
                 name="txcm_call_tool",
                 description=(
                     "调用腾讯频道 MCP 原始工具。arguments_json 必须是 JSON object 字符串。"
-                    "鉴权由插件自动处理：8011/130001=接口或工具不存在，151=登录态失效需 /txcm login。"
+                    "仅限管理员；工具列在目录中也可能暂不可用（130001）。"
                     "写操作和高风险操作受插件配置开关限制。"
                 ),
                 parameters=object_parameters(
@@ -253,7 +288,7 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
                 description=(
                     "按 CLI 命令名定位 MCP tool 并调用。arguments_json 必须是对应 MCP tool schema 的 "
                     "JSON object 字符串，写操作和高风险操作受插件配置开关限制。"
-                    "鉴权由插件自动处理：8011/130001=接口或工具不存在，151=登录态失效需 /txcm login。"
+                    "仅限管理员；130001 表示本次网关接口不可用。"
                 ),
                 parameters=object_parameters(
                     {
@@ -278,37 +313,12 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
                 ),
                 plugin=self,
             ),
+            *(
+                TencentChannelFunctionTool(name=name, **spec, plugin=self)
+                for name, spec in semantic_tools.SPECS.items()
+            ),
         )
-        await self._ensure_default_tool_permissions()
         logger.info(f"[{PLUGIN_NAME}] Tencent Channel LLM tools registered")
-
-    async def _ensure_default_tool_permissions(self) -> None:
-        """把本插件 LLM Tools 的默认权限交给 AstrBot 权限配置。
-
-        AstrBot 只在 ``tool_permissions._default`` 里没有该工具时才回退到"非内置工具
-        默认 member（不限制）"，所以这里显式写入 admin，避免本插件的写操作级工具
-        被普通成员直接调用。已存在的配置不会被覆盖。
-        """
-        try:
-            perms_store = await sp.global_get("tool_permissions", {})
-            if not isinstance(perms_store, dict):
-                perms_store = {}
-            defaults = perms_store.get("_default", {})
-            if not isinstance(defaults, dict):
-                defaults = {}
-
-            changed = False
-            for tool_name in TXCM_LLM_TOOL_NAMES:
-                if tool_name not in defaults:
-                    defaults[tool_name] = "admin"
-                    changed = True
-            if changed:
-                perms_store["_default"] = defaults
-                await sp.global_put("tool_permissions", perms_store)
-        except Exception as exc:  # 兜底告警，不阻断插件加载
-            logger.warning(
-                f"[{PLUGIN_NAME}] failed to set default tool permissions: {exc}"
-            )
 
     async def terminate(self) -> None:
         if self._login_task and not self._login_task.done():
@@ -327,6 +337,8 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
         return self.config.get(key, fallback)
 
     def _set_cfg(self, key: str, value: Any) -> None:
+        if key == "qq_ai_connect_token" and value != self._cfg(key):
+            self._data_cache = {}
         path = CONFIG_PATHS.get(key)
         if path:
             section = self.config.get(path[0])
@@ -346,63 +358,55 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
         """从任意响应里抽出原始频道条目（结构解析见 channel_data.extract_guilds）。"""
         return cdata.extract_guilds(data)
 
-    async def _list_guilds_payload(self) -> dict[str, Any]:
+    async def _list_guilds_payload(self, caller: Caller) -> dict[str, Any]:
         result = await self.call_mcp_tool(
             "get_my_join_guild_info",
             DEFAULT_GUILD_LIST_ARGUMENTS,
-            bypass_risk_gate=True,
+            caller=caller,
         )
         return {
             "parsed": result,
-            "guilds": self._extract_guilds(result.get("message")),
+            "guilds": self._extract_guilds(self._tool_payload(result)),
         }
 
-    def _format_guilds(self, guilds: list[dict[str, Any]]) -> str:
-        if not guilds:
-            return "未解析到频道列表。Token 可能有效，但上游返回结构与预期不同。"
-
-        lines = [f"已加入频道：{len(guilds)} 个"]
-        for index, guild in enumerate(guilds[:20], start=1):
-            name = (
-                guild.get("guildName")
-                or guild.get("strGuildName")
-                or guild.get("name")
-                or "未命名频道"
-            )
-            number = guild.get("guildNumber") or guild.get("strGuildNumber") or ""
-            member_num = guild.get("memberNum") or guild.get("uint32MemberNum") or ""
-            suffix = []
-            if number:
-                suffix.append(f"频道号 {number}")
-            if member_num:
-                suffix.append(f"{member_num} 人")
-            lines.append(
-                f"{index}. {name}" + (f"（{'，'.join(suffix)}）" if suffix else "")
-            )
-        if len(guilds) > 20:
-            lines.append(f"... 还有 {len(guilds) - 20} 个未显示")
+    def _format_guilds(self, result: dict) -> str:
+        if not result["ok"]:
+            return f"获取频道列表失败：{result['error']}"
+        guilds = result["items"]
+        lines = [
+            f"已加入频道（本页 {len(guilds)} 个）："
+            if guilds
+            else "本页没有已加入的频道。"
+        ]
+        for guild in guilds:
+            details = [f"ID {guild['guild_id']}"]
+            if guild["guild_number"]:
+                details.append(f"频道号 {guild['guild_number']}")
+            if guild["member_count"] is not None:
+                details.append(f"{guild['member_count']} 人")
+            lines.append(f"{guild['name'] or '未命名频道'}（{'，'.join(details)}）")
+        if result["next"]:
+            lines.append(f"下一页：/txcm list {result['next']}")
         return "\n".join(lines)
 
     async def _status_payload(self) -> dict[str, Any]:
         server = await self._initialize_mcp()
         tools = await self._list_mcp_tools()
         payload: dict[str, Any] = {
-            "endpoint": self._cfg("mcp_endpoint"),
+            "endpoint": (
+                DEFAULT_MCP_ENDPOINT
+                if self._cfg("mcp_endpoint") == DEFAULT_MCP_ENDPOINT
+                else "自定义 MCP 端点"
+            ),
             "token_configured": bool(self._token()),
-            "server": server.get("serverInfo", server),
+            "server": server.get("serverInfo", {}),
             "tool_count": len(tools),
             "cli_command_count": len(CLI_COMMANDS),
-            "write_tools_enabled": bool(self._cfg("enable_write_tools")),
-            "high_risk_tools_enabled": bool(self._cfg("enable_high_risk_tools")),
+            "write_tools_enabled": self._cfg("enable_write_tools") is True,
+            "high_risk_tools_enabled": self._cfg("enable_high_risk_tools") is True,
         }
-        if self._token():
-            try:
-                guilds_payload = await self._list_guilds_payload()
-                payload["credential_probe"] = "ok"
-                payload["guild_count"] = len(guilds_payload["guilds"])
-            except TencentChannelError as exc:
-                payload["credential_probe"] = f"failed: {exc}"
         payload["skill_update"] = await self._check_skill_update()
+        payload["skill_update"].pop("error", None)
         payload["skill_update"]["localized_version"] = (
             skill_localize.localized_skill_version(Path(__file__).resolve().parent)
         )
@@ -481,27 +485,27 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
     # 全部收在插件内部，对外只给模型干净的字段。
     # ------------------------------------------------------------------ #
     async def _guilds_normalized(
-        self, *, use_cache: bool = True
+        self, caller: Caller, *, use_cache: bool = True
     ) -> list[dict[str, Any]]:
         """归一化后的"我加入的频道"（解码频道名、带 TTL 缓存）。"""
+        account_cache = self._data_cache
         if use_cache:
-            cached = self._cache_get("guilds")
+            cached = self._cache_get("guilds", caller=caller)
             if cached is not None:
                 return cached
-        payload = await self._list_guilds_payload()
+        payload = await self._list_guilds_payload(caller)
         guilds = [
             normalized
             for normalized in (cdata.normalize_guild(raw) for raw in payload["guilds"])
             if normalized.get("guild_id")
         ]
-        if guilds:
-            self._cache_set("guilds", guilds)
+        self._cache_set("guilds", guilds, account_cache=account_cache)
         return guilds
 
-    async def _resolve_guild(self, reference: str) -> dict[str, Any]:
+    async def _resolve_guild(self, caller: Caller, reference: str) -> dict[str, Any]:
         """把频道 id / 频道号 / 名称片段解析成归一化频道信息。"""
         key = str(reference or "").strip()
-        guilds = await self._guilds_normalized()
+        guilds = await self._guilds_normalized(caller)
         logger.debug(f"[txcm] 解析频道引用：缓存频道数={len(guilds)}")
         if not guilds:
             raise TencentChannelError(
@@ -526,14 +530,15 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
         )
         raise TencentChannelError(f"没找到频道「{key}」。当前账号已加入：{available}")
 
-    async def _channel_map(self, guild_id: str) -> dict[str, str]:
+    async def _channel_map(self, caller: Caller, guild_id: str) -> dict[str, str]:
         """子频道 id -> 版块名（带 TTL 缓存）。"""
+        account_cache = self._data_cache
         cache_key = f"channels:{guild_id}"
-        cached = self._cache_get(cache_key)
+        cached = self._cache_get(cache_key, caller=caller)
         if cached is not None:
             return cached
         result = await self.call_mcp_tool(
-            "get_guild_channel_list", {"guildIds": [guild_id]}
+            "get_guild_channel_list", {"guildIds": [guild_id]}, caller=caller
         )
         raw_channels = cdata.extract_channels(self._tool_payload(result))
         mapping = {
@@ -541,17 +546,16 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
             for channel in (cdata.normalize_channel(raw) for raw in raw_channels)
             if channel.get("channel_id")
         }
-        if mapping:
-            self._cache_set(cache_key, mapping)
+        self._cache_set(cache_key, mapping, account_cache=account_cache)
         return mapping
 
-    async def _safe_channel_map(self, guild_id: str) -> dict[str, str]:
+    async def _safe_channel_map(self, caller: Caller, guild_id: str) -> dict[str, str]:
         """取版块名映射；失败时退化为空映射，不阻断主流程。
 
         降级会打 warning 日志：否则模型和用户都分不清"没有版块名"还是"版块接口坏了"。
         """
         try:
-            return await self._channel_map(guild_id)
+            return await self._channel_map(caller, guild_id)
         except TencentChannelError as exc:
             logger.warning(
                 f"[{PLUGIN_NAME}] 获取版块列表失败，本次结果不带版块名：{exc}"
@@ -597,7 +601,9 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
                 view[key] = comment[key]
         return view
 
-    async def _search_feeds(self, guild_id: str, query: str) -> dict[str, Any]:
+    async def _search_feeds(
+        self, caller: Caller, guild_id: str, query: str
+    ) -> dict[str, Any]:
         """调用搜索接口并返回业务数据（searchType.type 必须为 0）。"""
         result = await self.call_mcp_tool(
             "get_search_guild_feed",
@@ -607,6 +613,7 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
                 "searchType": {"type": 0, "feedType": 1},
                 "cookie": "",
             },
+            caller=caller,
         )
         return self._tool_payload(result) or {}
 
@@ -633,17 +640,18 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
         return ""
 
     async def _fetch_guild_feeds(
-        self, guild_id: str, get_type: int, count: int
+        self, caller: Caller, guild_id: str, get_type: int, count: int
     ) -> dict[str, Any]:
         """调用帖子流接口并返回业务数据。"""
         result = await self.call_mcp_tool(
             "get_guild_feeds",
             {"guildId": guild_id, "getType": get_type, "count": count},
+            caller=caller,
         )
         return self._tool_payload(result) or {}
 
     async def _feed_comments(
-        self, feed_id: str, *, guild_id: str = "", channel_id: str = ""
+        self, caller: Caller, feed_id: str, *, guild_id: str = "", channel_id: str = ""
     ) -> list[dict[str, Any]]:
         """取某帖评论。
 
@@ -655,13 +663,13 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
         arguments: dict[str, Any] = {"feedId": feed_id, "pageSize": 20}
         if guild_id and channel_id:
             arguments["channelSign"] = {"guildId": guild_id, "channelId": channel_id}
-        result = await self.call_mcp_tool("get_feed_comments", arguments)
+        result = await self.call_mcp_tool("get_feed_comments", arguments, caller=caller)
         raw_comments = cdata.extract_comments(self._tool_payload(result))
         return [self._comment_view(raw) for raw in raw_comments]
 
-    async def tool_guild_channels(self, guild: str) -> str:
-        target = await self._resolve_guild(guild)
-        mapping = await self._channel_map(target["guild_id"])
+    async def tool_guild_channels(self, caller: Caller, guild: str) -> str:
+        target = await self._resolve_guild(caller, guild)
+        mapping = await self._channel_map(caller, target["guild_id"])
         return _json_dumps(
             {
                 "ok": True,
@@ -673,16 +681,20 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
                 ],
             },
             12000,
+            next_tool="txcm_guild",
+            arguments={"action": "channels", "guild": target["guild_id"]},
         )
 
-    async def tool_search_feeds(self, guild: str, keyword: str, limit: int = 10) -> str:
-        target = await self._resolve_guild(guild)
+    async def tool_search_feeds(
+        self, caller: Caller, guild: str, keyword: str, limit: int = 10
+    ) -> str:
+        target = await self._resolve_guild(caller, guild)
         query = str(keyword or "").strip()
         if not query:
             raise TencentChannelError("keyword 不能为空。")
         count = max(1, min(cdata.as_int(limit, 10) or 10, 30))
-        payload = await self._search_feeds(target["guild_id"], query)
-        channels = await self._safe_channel_map(target["guild_id"])
+        payload = await self._search_feeds(caller, target["guild_id"], query)
+        channels = await self._safe_channel_map(caller, target["guild_id"])
         feeds = [self._feed_view(raw, channels) for raw in cdata.extract_feeds(payload)]
         ranked = [
             row["item"]
@@ -701,22 +713,26 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
                 "feeds": ranked[:count],
             },
             12000,
+            next_tool="txcm_search",
+            arguments={"scope": "feeds", "guild": target["guild_id"], "query": query},
         )
 
     async def tool_latest_feeds(
-        self, guild: str, count: int = 10, order: str = "hot"
+        self, caller: Caller, guild: str, count: int = 10, order: str = "hot"
     ) -> str:
-        target = await self._resolve_guild(guild)
+        target = await self._resolve_guild(caller, guild)
         size = max(1, min(cdata.as_int(count, 10) or 10, 30))
         wanted = str(order or "hot").strip().lower()
         get_type = 2 if wanted in ("new", "latest", "最新") else 1
-        channels = await self._safe_channel_map(target["guild_id"])
-        payload = await self._fetch_guild_feeds(target["guild_id"], get_type, size)
+        channels = await self._safe_channel_map(caller, target["guild_id"])
+        payload = await self._fetch_guild_feeds(
+            caller, target["guild_id"], get_type, size
+        )
         feeds = [self._feed_view(raw, channels) for raw in cdata.extract_feeds(payload)]
         note = ""
         if not feeds and get_type == 2:
             # 实测 getType=2（最新）经常返回空列表，退回热门流并说明，避免模型拿到空结果
-            payload = await self._fetch_guild_feeds(target["guild_id"], 1, size)
+            payload = await self._fetch_guild_feeds(caller, target["guild_id"], 1, size)
             feeds = [
                 self._feed_view(raw, channels) for raw in cdata.extract_feeds(payload)
             ]
@@ -731,10 +747,16 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
                 "note": note,
             },
             12000,
+            next_tool="txcm_feeds",
+            arguments={
+                "guild": target["guild_id"],
+                "order": "latest" if get_type == 2 else "hot",
+            },
         )
 
     async def tool_read_feed(
         self,
+        caller: Caller,
         feed_id: str,
         guild: str = "",
         channel_id: str = "",
@@ -751,7 +773,9 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
             "comments": [],
             "note": "",
         }
-        detail = await self.call_mcp_tool("get_feed_detail", {"feedId": fid})
+        detail = await self.call_mcp_tool(
+            "get_feed_detail", {"feedId": fid}, caller=caller
+        )
         detail_payload = self._tool_payload(detail)
         raw_feeds = cdata.extract_feeds(detail_payload) if detail_payload else []
         if raw_feeds:
@@ -763,7 +787,7 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
             guild_id = str(guild or "").strip()
             if guild_id and not guild_id.isdigit():
                 try:
-                    guild_id = (await self._resolve_guild(guild_id))["guild_id"]
+                    guild_id = (await self._resolve_guild(caller, guild_id))["guild_id"]
                 except TencentChannelError as exc:
                     payload["note"] = f"频道解析失败：{exc}；"
                     guild_id = ""
@@ -774,17 +798,23 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
                 channel_id = str((payload["feed"] or {}).get("channel_id") or "")
             try:
                 payload["comments"] = await self._feed_comments(
-                    fid, guild_id=guild_id, channel_id=channel_id
+                    caller, fid, guild_id=guild_id, channel_id=channel_id
                 )
             except TencentChannelError as exc:
                 payload["note"] += (
                     f"评论获取失败：{exc}。可先用 txcm_search_feeds 或 txcm_latest_feeds "
                     "拿到 channel_id 后重试（评论接口需要 channelSign）。"
                 )
-        return _json_dumps(payload, 16000)
+        return _json_dumps(
+            payload,
+            16000,
+            next_tool="txcm_feed",
+            arguments={"action": "detail", "feed_id": fid},
+        )
 
     async def tool_do_comment(
         self,
+        caller: Caller,
         feed_id: str,
         content: str,
         poster_tinyid: str = "",
@@ -798,7 +828,12 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
         if not text:
             raise TencentChannelError("content 不能为空。")
 
-        detail = await self.call_mcp_tool("get_feed_detail", {"feedId": fid})
+        caller.require(
+            tool_access("do_comment", {"commentType": comment_type}), self._cfg
+        )
+        detail = await self.call_mcp_tool(
+            "get_feed_detail", {"feedId": fid}, caller=caller
+        )
         raw_feeds = cdata.extract_feeds(self._tool_payload(detail))
         if not raw_feeds:
             raise TencentChannelError("未取到原帖数据，无法安全发表评论；请稍后重试。")
@@ -813,23 +848,26 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
         result = await self.call_mcp_tool(
             "do_comment",
             {
-                "commentType": int(comment_type),
+                "commentType": comment_type,
                 "feed": raw_feeds[0],
                 "comment": comment,
             },
+            caller=caller,
         )
-        return _json_dumps(result, 8000)
+        return _json_dumps(result, 8000, confirmed=result)
 
-    async def tool_ask_channel(self, guild: str, question: str, limit: int = 5) -> str:
+    async def tool_ask_channel(
+        self, caller: Caller, guild: str, question: str, limit: int = 5
+    ) -> str:
         """组合动作：搜帖子 → 读评论 → 按相关度排序，带出处返回回答素材。"""
-        target = await self._resolve_guild(guild)
+        target = await self._resolve_guild(caller, guild)
         text = str(question or "").strip()
         if not text:
             raise TencentChannelError("question 不能为空。")
         size = max(1, min(cdata.as_int(limit, 5) or 5, 8))
 
-        payload = await self._search_feeds(target["guild_id"], text)
-        channels = await self._safe_channel_map(target["guild_id"])
+        payload = await self._search_feeds(caller, target["guild_id"], text)
+        channels = await self._safe_channel_map(caller, target["guild_id"])
         posts = [self._feed_view(raw, channels) for raw in cdata.extract_feeds(payload)]
         ranked = [
             row["item"]
@@ -844,6 +882,7 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
             entry["comments"] = []
             try:
                 comments = await self._feed_comments(
+                    caller,
                     post["feed_id"],
                     guild_id=target["guild_id"],
                     channel_id=post["channel_id"],
@@ -895,8 +934,10 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
             {
                 "tools": rows,
                 "unavailable": sorted(UNAVAILABLE_TOOLS),
-                "note": "unavailable 中的工具在网关上不可用（调用 130001），已被插件禁用。",
-            }
+                "note": "目录只表示网关声明了工具，可用性以本次调用响应为准。",
+            },
+            next_tool="txcm_introspect",
+            arguments={"kind": "tools", "query": keyword},
         )
 
     async def tool_get_tool_schema(self, tool_name: str) -> str:
@@ -907,15 +948,23 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
                 mcp_protocol.normalize_tool_name(str(tool.get("name") or ""))
                 == normalized
             ):
-                return _json_dumps(tool)
+                return _json_dumps(
+                    tool,
+                    next_tool="txcm_introspect",
+                    arguments={"kind": "schema", "tool_name": normalized},
+                )
         raise TencentChannelError(f"未找到 MCP 工具: {tool_name}")
 
-    async def tool_list_guilds(self) -> str:
+    async def tool_list_guilds(self, caller: Caller) -> str:
         """列出已加入的频道（频道名/频道号自动 base64 解码）。"""
-        guilds = await self._guilds_normalized()
+        guilds = await self._guilds_normalized(caller)
         if guilds:
-            return _json_dumps({"ok": True, "count": len(guilds), "guilds": guilds})
-        payload = await self._list_guilds_payload()
+            return _json_dumps(
+                {"ok": True, "count": len(guilds), "guilds": guilds},
+                next_tool="txcm_guild",
+                arguments={"action": "list"},
+            )
+        payload = await self._list_guilds_payload(caller)
         return _json_dumps(
             {
                 "ok": False,
@@ -928,6 +977,7 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
 
     async def tool_call_tool(
         self,
+        caller: Caller,
         tool_name: str,
         arguments: dict[str, Any] | None = None,
         arguments_json: str = "",
@@ -940,8 +990,8 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
             raise TencentChannelError(
                 'arguments_json 必须是 JSON object 字符串，例如 {"guildId":"123"}。'
             )
-        result = await self.call_mcp_tool(tool_name, arguments)
-        return _json_dumps(result)
+        result = await self.call_mcp_tool(tool_name, arguments, caller=caller)
+        return _dump_mcp_result(tool_name, arguments, result)
 
     def _skill_cache_dir(self) -> Path | None:
         """官方 Skill 缓存目录；定位失败时返回 None，仅保留内置踩坑附录。"""
@@ -968,6 +1018,7 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
             cache_dir, session, proxy, force=force
         )
         logger.debug(f"[txcm] 官方 Skill 缓存刷新结果：{refresh}")
+        return refresh
 
     async def _localize_official_skill(self, *, force: bool = False) -> dict[str, Any]:
         """下载官方 Skill 并调用模型本地化；任何失败保留现有技能。"""
@@ -1002,13 +1053,8 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
                 "stage": "localize",
                 "official_version": official_version,
             }
-        mapping_rows = [
-            f"{command} -> {item.get('tool')}"
-            for command, item in CLI_COMMANDS.items()
-            if item.get("tool")
-        ]
         prompt = skill_localize.build_localize_prompt(
-            files, official_version, mapping_rows
+            files, official_version, semantic_tools.catalog_rows()
         )
         logger.debug(
             f"[txcm] Skill 本地化：provider={'自定义' if provider_id else '主 LLM'} "
@@ -1057,13 +1103,18 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
                     "supported_by_plugin": bool(item.get("tool")),
                 }
             )
-        return _json_dumps(rows)
+        return _json_dumps(
+            rows,
+            next_tool="txcm_introspect",
+            arguments={"kind": "cli", "query": keyword},
+        )
 
     async def tool_get_cli_mapping(self, command: str) -> str:
         return _json_dumps(self._cli_mapping_payload(command))
 
     async def tool_call_cli_command(
         self,
+        caller: Caller,
         command: str,
         arguments: dict[str, Any] | None = None,
         arguments_json: str = "",
@@ -1080,34 +1131,38 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
             raise TencentChannelError(
                 'arguments_json 必须是 JSON object 字符串，例如 {"guildId":"123"}。'
             )
-        result = await self.call_mcp_tool(tool_name, arguments)
-        return _json_dumps({"mapping": mapping, "result": result})
+        result = await self.call_mcp_tool(tool_name, arguments, caller=caller)
+        return _dump_mcp_result(tool_name, arguments, result, mapping)
 
     async def tool_endpoint_guide(self, topic: str = "") -> str:
-        return _json_dumps(self._endpoint_payload(topic))
+        return _json_dumps(
+            self._endpoint_payload(topic),
+            next_tool="txcm_introspect",
+            arguments={"kind": "endpoints", "topic": topic},
+        )
 
     def _help_text(self) -> str:
         return (
             "腾讯频道社区管理工具指令：\n"
-            "/txcm status - 检查端点与 Token\n"
-            "/txcm token <token> - 写入 QQ AI Connect Token\n"
-            "/txcm login - 发起设备码登录并自动轮询\n"
+            "/txcm status - 查看网关状态和 Token 是否已配置\n"
+            "/txcm token <token> - 管理员写入 QQ AI Connect Token\n"
+            "/txcm login - 管理员发起设备码登录\n"
             "/txcm tools [关键词] - 列出 MCP 工具\n"
             "/txcm cli [关键词] - 列出 CLI 命令与 MCP 映射\n"
             "/txcm map <domain.action> - 查看 CLI 命令映射\n"
             "/txcm endpoints [topic] - 查看接口参考\n"
             "/txcm schema <工具名> - 查看工具 schema\n"
-            "/txcm list - 列出已加入频道\n"
+            "/txcm list [cursor] - 分页查看已加入频道，按回复中的命令继续\n"
             "/txcm call <工具名> <JSON> - 调用原始 MCP 工具\n"
             "/txcm ccall <domain.action> <JSON> - 按 CLI 命令名调用 MCP 工具\n"
-            "/txcm guide [topic] - 查看官方 Skill 与踩坑附录"
+            "/txcm guide [topic] - 查看插件使用指引\n"
+            "/txcm skill_update - 管理员刷新并本地化官方 Skill"
         )
 
     @filter.command_group("txcm")
     def txcm(self):
         """腾讯频道社区管理工具指令组。"""
 
-    @txcm.custom_filter(filter.PermissionTypeFilter, filter.PermissionType.ADMIN)
     @txcm.command("help")
     async def txcm_help(
         self, event: AstrMessageEvent
@@ -1115,7 +1170,6 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
         """显示腾讯频道插件帮助。"""
         yield event.plain_result(self._help_text())
 
-    @txcm.custom_filter(filter.PermissionTypeFilter, filter.PermissionType.ADMIN)
     @txcm.command("status")
     async def txcm_status(
         self, event: AstrMessageEvent
@@ -1133,12 +1187,9 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
             f"Token：{'已配置' if payload['token_configured'] else '未配置'}",
             f"工具数：{payload['tool_count']}",
             f"CLI 映射：{payload['cli_command_count']} 条",
-            f"凭证探测：{payload.get('credential_probe', '未执行')}",
             f"写操作：{'开启' if payload['write_tools_enabled'] else '关闭'}",
             f"高风险操作：{'开启' if payload['high_risk_tools_enabled'] else '关闭'}",
         ]
-        if "guild_count" in payload:
-            lines.append(f"已解析频道数：{payload['guild_count']}")
         skill = payload.get("skill_update")
         if isinstance(skill, dict):
             current = skill.get("current_version", "?")
@@ -1159,6 +1210,10 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
         token: GreedyStr,
     ) -> AsyncGenerator[MessageEventResult, None]:
         """写入 QQ AI Connect Token。"""
+        caller = Caller.from_event(event)
+        if not caller.is_admin or not caller.interactive:
+            yield event.plain_result("只有交互会话中的 AstrBot 管理员可以更改 Token。")
+            return
         value = str(token or "").strip()
         if value.lower().startswith("bearer "):
             value = value[7:].strip()
@@ -1169,7 +1224,7 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
         self._set_cfg("qq_ai_connect_token", value)
         self._save_config()
         try:
-            await self._list_guilds_payload()
+            await self._list_guilds_payload(caller)
             yield event.plain_result("Token 已写入配置，凭证探测成功。")
         except TencentChannelError as exc:
             yield event.plain_result(f"Token 已写入配置，但凭证探测失败：{exc}")
@@ -1180,6 +1235,10 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
         self, event: AstrMessageEvent
     ) -> AsyncGenerator[MessageEventResult, None]:
         """发起设备码登录并后台自动轮询。"""
+        caller = Caller.from_event(event)
+        if not caller.is_admin or not caller.interactive:
+            yield event.plain_result("只有交互会话中的 AstrBot 管理员可以发起登录。")
+            return
         if self._login_task and not self._login_task.done():
             yield event.plain_result("已有腾讯频道登录轮询任务正在运行。")
             return
@@ -1227,7 +1286,6 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
             self._login_poll_loop(event, device_code, device_id, interval, expires_in)
         )
 
-    @txcm.custom_filter(filter.PermissionTypeFilter, filter.PermissionType.ADMIN)
     @txcm.command("tools")
     async def txcm_tools(
         self,
@@ -1250,11 +1308,12 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
                 continue
             lines.append(f"- {name}: {desc[:80]}")
             if len(lines) >= 60:
-                lines.append("... 已截断，请加关键词过滤")
+                lines.append(
+                    "可加关键词过滤，或用 txcm_introspect 的 tools 动作分页查看完整目录。"
+                )
                 break
         yield event.plain_result("\n".join(lines) if lines else "未找到匹配工具。")
 
-    @txcm.custom_filter(filter.PermissionTypeFilter, filter.PermissionType.ADMIN)
     @txcm.command("cli")
     async def txcm_cli(
         self,
@@ -1285,11 +1344,12 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
             if item.get("note"):
                 lines.append(f"  {item['note']}")
             if len(lines) >= 90:
-                lines.append("... 已截断，请加关键词过滤")
+                lines.append(
+                    "可加关键词过滤，或用 txcm_introspect 的 cli 动作分页查看完整目录。"
+                )
                 break
         yield event.plain_result("\n".join(lines) if lines else "未找到匹配命令。")
 
-    @txcm.custom_filter(filter.PermissionTypeFilter, filter.PermissionType.ADMIN)
     @txcm.command("map")
     async def txcm_map(
         self,
@@ -1307,7 +1367,6 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
             return
         yield event.plain_result(_json_dumps(payload))
 
-    @txcm.custom_filter(filter.PermissionTypeFilter, filter.PermissionType.ADMIN)
     @txcm.command("endpoints")
     async def txcm_endpoints(
         self,
@@ -1320,9 +1379,14 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
         except TencentChannelError as exc:
             yield event.plain_result(str(exc))
             return
-        yield event.plain_result(_json_dumps(payload))
+        yield event.plain_result(
+            _json_dumps(
+                payload,
+                next_tool="txcm_introspect",
+                arguments={"kind": "endpoints", "topic": str(topic or "")},
+            )
+        )
 
-    @txcm.custom_filter(filter.PermissionTypeFilter, filter.PermissionType.ADMIN)
     @txcm.command("schema")
     async def txcm_schema(
         self,
@@ -1337,26 +1401,25 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
             return
         yield event.plain_result(text)
 
-    @txcm.custom_filter(filter.PermissionTypeFilter, filter.PermissionType.ADMIN)
     @txcm.command("list")
     async def txcm_list(
-        self, event: AstrMessageEvent
+        self, event: AstrMessageEvent, cursor: str = ""
     ) -> AsyncGenerator[MessageEventResult, None]:
-        """列出当前账号已加入频道。"""
-        try:
-            payload = await self._list_guilds_payload()
-        except TencentChannelError as exc:
-            yield event.plain_result(f"获取频道列表失败：{exc}")
-            return
-        yield event.plain_result(self._format_guilds(payload["guilds"]))
+        """分页列出当前账号已加入的频道。"""
+        result = await semantic_tools.dispatch(
+            self,
+            Caller.from_event(event),
+            "txcm_guild",
+            {"action": "list", "cursor": cursor},
+        )
+        yield event.plain_result(self._format_guilds(result))
 
-    @txcm.custom_filter(filter.PermissionTypeFilter, filter.PermissionType.ADMIN)
     @txcm.command("call")
     async def txcm_call(
         self,
         event: AstrMessageEvent,
         tool_name: str,
-        raw_json: GreedyStr = "",
+        raw_json: GreedyStr,
     ) -> AsyncGenerator[MessageEventResult, None]:
         """调用腾讯频道 MCP 原始工具。"""
         arguments = mcp_protocol.parse_json_text(str(raw_json or "{}"), fallback=None)
@@ -1367,19 +1430,23 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
             return
 
         try:
-            result = await self.call_mcp_tool(tool_name, arguments)
+            result = await self.tool_call_tool(
+                Caller.from_event(event), tool_name, arguments
+            )
+        except WriteOutcomeUnknown as exc:
+            yield event.plain_result(str(exc))
+            return
         except TencentChannelError as exc:
             yield event.plain_result(f"调用失败：{exc}")
             return
-        yield event.plain_result(_json_dumps(result))
+        yield event.plain_result(result)
 
-    @txcm.custom_filter(filter.PermissionTypeFilter, filter.PermissionType.ADMIN)
     @txcm.command("ccall")
     async def txcm_ccall(
         self,
         event: AstrMessageEvent,
         command: str,
-        raw_json: GreedyStr = "",
+        raw_json: GreedyStr,
     ) -> AsyncGenerator[MessageEventResult, None]:
         """按 CLI 命令名定位 MCP 工具并调用。"""
         arguments = mcp_protocol.parse_json_text(str(raw_json or "{}"), fallback=None)
@@ -1390,13 +1457,17 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
             return
 
         try:
-            result = await self.tool_call_cli_command(command, arguments)
+            result = await self.tool_call_cli_command(
+                Caller.from_event(event), command, arguments
+            )
+        except WriteOutcomeUnknown as exc:
+            yield event.plain_result(str(exc))
+            return
         except TencentChannelError as exc:
             yield event.plain_result(f"调用失败：{exc}")
             return
         yield event.plain_result(result)
 
-    @txcm.custom_filter(filter.PermissionTypeFilter, filter.PermissionType.ADMIN)
     @txcm.command("guide")
     async def txcm_guide(
         self,
@@ -1406,12 +1477,17 @@ class TencentChannelCommunityPlugin(McpClientMixin, DeviceLoginMixin, Star):
         """查看踩坑附录使用规则。"""
         yield event.plain_result(skill_guide_text(str(topic or "")))
 
+    @txcm.custom_filter(filter.PermissionTypeFilter, filter.PermissionType.ADMIN)
     @txcm.command("skill_update")
     async def txcm_skill_update(
         self,
         event: AstrMessageEvent,
     ) -> AsyncGenerator[MessageEventResult, None]:
         """拉取官方 Skill 并调用模型本地化为插件内置技能。"""
+        caller = Caller.from_event(event)
+        if not caller.is_admin or not caller.interactive:
+            yield event.plain_result("只有交互会话中的 AstrBot 管理员可以刷新 Skill。")
+            return
         result = await self._localize_official_skill(force=True)
         if result.get("error"):
             yield event.plain_result(
