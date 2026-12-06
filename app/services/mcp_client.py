@@ -541,9 +541,8 @@ class McpClientMixin:
 
         if "api info not exist" in text.lower() or code == "130001":
             return (
-                "网关上不存在该工具/接口（retCode 130001 api info not exist），"
-                "通常是工具名拼写错误。请用 txcm_list_tools 确认工具名，"
-                "再用 txcm_get_tool_schema 查看入参后重试。"
+                "网关本次未提供该接口（130001 api info not exist）。"
+                "工具即使出现在目录里也可能暂不可用；可用 txcm_introspect 的 tools 或 schema 查看声明。"
             )
         if code == "8011" or "未登录" in text or "token" in text.lower():
             return "腾讯频道鉴权失败，请使用 /txcm login 重新授权，或用 /txcm token 写入有效 Token。"

@@ -1,5 +1,7 @@
 # 内容管理（feed）
 
+> 腾讯官方 CLI 协议资料，不能作为 AstrBot 调用步骤。插件用法见 [AstrBot 技能说明](../SKILL.md)。
+
 > **参数定义用 `tencent-channel-cli schema feed.<action>` 查，示例用 `--help` 看。本文档只写 schema 不体现的规则。**
 
 **关键提醒**：发帖/评论/回复涉及 @用户时，必须先查 `tiny_id` 填入 `at_users`，严禁在 content 中手写 `@昵称`（详见 SKILL.md 硬规则）。

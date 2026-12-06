@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 PLUGIN_NAME = "astrbot_plugin_tencent_channel_community"
-PLUGIN_VERSION = "v0.4.0"
+PLUGIN_VERSION = "v0.5.0"
 
 DEFAULT_MCP_ENDPOINT = "https://graph.qq.com/mcp_gateway/open_platform_agent_mcp/mcp"
 DEFAULT_AUTH_BASE_URL = (
@@ -27,7 +27,7 @@ SKILL_VERSION = "1.1.5"
 REQUEST_DEVICE_CODE_OIDB = {"uint32_command": "0x995b", "uint32_service_type": "1"}
 POLL_DEVICE_TOKEN_OIDB = {"uint32_command": "0x995d", "uint32_service_type": "1"}
 
-TXCM_LLM_TOOL_NAMES = (
+LEGACY_LLM_TOOL_NAMES = (
     "txcm_status",
     "txcm_list_tools",
     "txcm_get_tool_schema",
@@ -43,6 +43,28 @@ TXCM_LLM_TOOL_NAMES = (
     "txcm_get_cli_mapping",
     "txcm_call_cli_command",
     "txcm_endpoint_guide",
+)
+
+TXCM_LLM_TOOL_NAMES = (
+    *LEGACY_LLM_TOOL_NAMES,
+    "txcm_search",
+    "txcm_feeds",
+    "txcm_feed",
+    "txcm_share",
+    "txcm_guild",
+    "txcm_members",
+    "txcm_publish",
+    "txcm_comment",
+    "txcm_react",
+    "txcm_feed_admin",
+    "txcm_guild_edit",
+    "txcm_channel_edit",
+    "txcm_membership",
+    "txcm_moderate",
+    "txcm_role",
+    "txcm_notice",
+    "txcm_message",
+    "txcm_introspect",
 )
 
 # 配置键 -> (_conf_schema.json 中的分组名, 分组内的键名)。

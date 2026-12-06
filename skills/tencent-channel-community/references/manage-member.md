@@ -1,5 +1,7 @@
 # 成员管理（manage-member）
 
+> 腾讯官方 CLI 协议资料，不能作为 AstrBot 调用步骤。插件用法见 [AstrBot 技能说明](../SKILL.md)。
+
 > **参数用 `tencent-channel-cli schema manage.<action>` 查，示例用 `--help` 看。本文档只写 schema 不体现的规则。**
 
 ## 意图→命令速查

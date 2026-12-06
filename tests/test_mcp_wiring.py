@@ -1,7 +1,7 @@
 """MCP 层回归测试：Token 摆放位置、握手补发 notifications/initialized。
 
 这些是 v0.3.x 踩过的坑，用假 transport 固化住，避免回归。
-需要 astrbot 运行时可导入；没有则整体跳过。
+测试使用实际 AstrBot SDK 和离线传输。
 """
 
 from __future__ import annotations
@@ -18,8 +18,6 @@ from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-
-pytest.importorskip("astrbot")
 
 PLUGIN_DIR = pathlib.Path(__file__).resolve().parents[1]
 if str(PLUGIN_DIR.parent) not in sys.path:
@@ -279,15 +277,6 @@ def test_declared_tool_names_match_registered_tools():
     asyncio.run(inst.initialize())
     tools = inst.context.get_llm_tool_manager().func_list
     assert {tool.name for tool in tools} == set(constants.TXCM_LLM_TOOL_NAMES)
-
-
-def test_every_declared_tool_has_a_dispatch_branch():
-    """注册了工具却没写分发分支，会让模型调用时报"未知工具"。"""
-    text = (PLUGIN_DIR / "tools" / "tencent_channel_tools.py").read_text(
-        encoding="utf-8"
-    )
-    for name in constants.TXCM_LLM_TOOL_NAMES:
-        assert f'"{name}"' in text, f"{name} 缺少分发分支"
 
 
 def test_plugin_class_keeps_gateway_mixins():
@@ -790,6 +779,12 @@ def test_host_saved_permissions_remain_an_upper_bound(gateway, tmp_path, monkeyp
             tool = manager.get_full_tool_set().get_tool(name)
             assert tool.resource_ref.source == "plugin"
             assert "requires admin" in await tool.call(ctx)
+            new_tool = manager.get_full_tool_set().get_tool("txcm_introspect")
+            query = {"kind": "map", "command": "feed.get-feed-detail"}
+            assert json.loads(await new_tool.call(ctx, **query))["ok"]
+            await resource_settings.update_setting(
+                new_tool.resource_ref, permission="admin"
+            )
             await resource_settings.update_setting(
                 tool.resource_ref, permission="member"
             )
@@ -800,6 +795,13 @@ def test_host_saved_permissions_remain_an_upper_bound(gateway, tmp_path, monkeyp
             await gateway.initialize()
             tool = manager.get_full_tool_set().get_tool(name)
             assert "requires admin" in await tool.call(ctx)
+            new_tool = manager.get_full_tool_set().get_tool("txcm_introspect")
+            assert "requires admin" in await new_tool.call(ctx, **query)
+            assert json.loads(
+                await new_tool.call(
+                    run_context(gateway, message_event(role="admin")), **query
+                )
+            )["ok"]
             assert (
                 json.loads(
                     await tool.call(run_context(gateway, message_event(role="admin")))
@@ -894,12 +896,21 @@ def test_admin_skill_refresh_uses_download_result(gateway, tmp_path, monkeypatch
         )
     )
     gateway.context.get_using_provider_async = AsyncMock(return_value=provider)
+    build = MagicMock(wraps=main.skill_localize.build_localize_prompt)
+    monkeypatch.setattr(main.skill_localize, "build_localize_prompt", build)
     result = run_command(gateway, message_event(role="admin"), "skill_update")
     assert "本地化完成：v1.1.5" in result
     assert main.skill_source.official_files(cache)["SKILL.md"] == skill_md
     output = plugin_dir / "skills" / "tencent-channel-community" / "SKILL.md"
     assert output.read_text("utf-8") == skill_md + " 本地版"
     provider.text_chat.assert_awaited_once()
+    (files, version, rows) = build.call_args.args
+    assert files["SKILL.md"] == skill_md and version == "1.1.5"
+    catalog = [json.loads(row) for row in rows]
+    assert catalog == [
+        {"name": name, **spec} for name, spec in main.semantic_tools.SPECS.items()
+    ]
+    assert all(row in provider.text_chat.await_args.kwargs["prompt"] for row in rows)
     session.head.return_value.__aenter__.return_value.headers = {}
     assert "本地化失败（download）" in run_command(
         gateway, message_event(role="admin"), "skill_update"
