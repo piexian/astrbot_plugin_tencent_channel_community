@@ -44,8 +44,72 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
+def _short_write_result(result: dict, max_chars: int) -> str:
+    if result["outcome"] == "unknown":
+        summary = error("写入结果待核实，请勿重发。", outcome="unknown")
+    else:
+        summary = page(
+            [], outcome="confirmed", note="写入已确认，过长的回执已省略，请勿重发。"
+        )
+        if len(_json(summary)) > max_chars:
+            del summary["note"]
+        id_fields = (
+            "id",
+            "receipt",
+            "receiptId",
+            "feedId",
+            "feed_id",
+            "commentId",
+            "comment_id",
+            "replyId",
+            "reply_id",
+            "noticeId",
+            "notice_id",
+            "msgId",
+            "msgSeq",
+            "message_id",
+            "guildId",
+            "guild_id",
+            "channelId",
+            "channel_id",
+            "roleId",
+            "role_id",
+        )
+        receipt = next((row for row in result["items"] if isinstance(row, dict)), {})
+        ids = {}
+        for source in (receipt, receipt.get("data"), result):
+            if not isinstance(source, dict):
+                continue
+            for key in id_fields:
+                value = source.get(key)
+                if (
+                    key in ids
+                    or type(value) not in (str, int)
+                    or not 0 < len(str(value)) <= 128
+                ):
+                    continue
+                candidate = {**ids, key: value}
+                if len(_json({**summary, "items": [candidate]})) <= max_chars:
+                    ids = candidate
+        summary["items"] = [ids] if ids else []
+    if result["outcome"] == "unknown" and len(_json(summary)) > max_chars:
+        summary["error"] = "待核实"
+    encoded = _json(summary)
+    if len(encoded) > max_chars:
+        raise ValueError("输出限制不足以容纳写入状态。")
+    return encoded
+
+
 def serialize(result: dict, *, max_chars: int = 16_000) -> str:
     """限制正文而不截断 ID、游标或 JSON；放不下完整条目时明确报错。"""
+
+    if result.get("outcome") in ("confirmed", "unknown"):
+        encoded = _json(result)
+        return (
+            encoded
+            if len(encoded) <= max_chars
+            else _short_write_result(result, max_chars)
+        )
 
     def shorten(node, limit):
         nonlocal truncated

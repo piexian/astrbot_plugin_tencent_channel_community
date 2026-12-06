@@ -131,14 +131,23 @@ HIGH_RISK_TOOLS = {
     "deal_notice",
 }
 
+# 这些原始写操作要求管理员身份和写开关，CLI 映射沿用同一权限。
+ADMIN_RAW_ONLY_TOOLS = frozenset(
+    {
+        "create_guild",
+        "upload_guild_avatar",
+        "upload_guild_avatar_pre",
+        "apply_media_upload",
+        "apply_media_upload_status_sync",
+    }
+)
+
 WRITE_TOOLS = {
+    *ADMIN_RAW_ONLY_TOOLS,
     "alter_feed",
-    "apply_media_upload",
-    "apply_media_upload_status_sync",
     "batch_essence",
     "change_role_member",
     "create_channel",
-    "create_guild",
     "create_guild_role_group",
     "deal_notice",
     "del_feed",
@@ -163,8 +172,6 @@ WRITE_TOOLS = {
     "top_feed_action",
     "update_guild_info",
     "update_join_guild_setting",
-    "upload_guild_avatar",
-    "upload_guild_avatar_pre",
 }
 
 DEFAULT_GUILD_LIST_ARGUMENTS = {

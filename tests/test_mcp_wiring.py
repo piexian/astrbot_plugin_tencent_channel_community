@@ -82,12 +82,18 @@ def run_context(inst, event):
     return ContextWrapper(context=AstrAgentContext(context=inst.context, event=event))
 
 
+def ack_response(url, payload, headers):
+    return {
+        "jsonrpc": "2.0",
+        "id": payload["id"],
+        "result": {"content": [{"type": "text", "text": "code(0):0"}]},
+    }
+
+
 @pytest.fixture
 def gateway():
     inst = make_instance()
-    inst._post_json = AsyncMock(
-        return_value={"result": {"content": [{"type": "text", "text": "code(0):0"}]}}
-    )
+    inst._post_json = AsyncMock(side_effect=ack_response)
     return inst
 
 
@@ -313,7 +319,7 @@ def test_skill_guide_default_output_covers_every_section():
         ("query_normal_dm_list", {}, False, True, True, False),
         ("query_normal_dm_list", {}, True, False, False, True),
         ("apply_media_upload_status_sync", {}, True, False, True, False),
-        ("apply_media_upload_status_sync", {}, False, True, False, True),
+        ("apply_media_upload_status_sync", {}, False, True, False, False),
         ("do_comment", {"commentType": 1}, False, True, False, True),
         ("do-comment", {"commentType": 0}, False, True, True, False),
         ("do_comment", {"commentType": 2}, True, True, False, False),
@@ -433,6 +439,66 @@ def test_whitelisted_commands_check_whole_role_batch(gateway, second):
     )
     assert json.loads(result)["result"]["code"] == 0
     assert gateway._post_json.await_args.args[1]["params"]["arguments"] == arguments
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "cli"),
+    [
+        (
+            "create_guild",
+            {
+                "guildName": "测试",
+                "source": {},
+                "guildProfile": "测试",
+                "uint32GuildCommunityType": 2,
+            },
+            "manage.create-theme-private-guild",
+        ),
+        (
+            "upload_guild_avatar",
+            {"guildId": "17", "img": "fixture"},
+            "manage.upload-guild-avatar",
+        ),
+        ("upload_guild_avatar_pre", {"img": "fixture"}, None),
+        ("apply_media_upload", {"reqHead": {}, "uploadReq": {}}, None),
+        ("apply_media_upload_status_sync", {"reqHead": {}, "uploadReq": {}}, None),
+    ],
+)
+def test_admin_raw_only_write_routes(gateway, name, arguments, cli):
+    assert name in constants.ADMIN_RAW_ONLY_TOOLS
+    mapped = {
+        key for key, item in main.CLI_COMMANDS.items() if item.get("tool") == name
+    }
+    assert mapped == ({cli} if cli else set())
+    body = json.dumps(arguments, separators=(",", ":"))
+    commands = [f"call {name.replace('_', '-')} {body}"]
+    if cli:
+        commands.append(f"ccall {cli} {body}")
+    member, admin = message_event(), message_event(role="admin")
+    gateway.config["tool_settings"] = {
+        "write_allow_users": [member.get_sender_id()],
+        "enable_write_tools": True,
+        "enable_high_risk_tools": False,
+    }
+    for command in commands:
+        assert "仅限 AstrBot 管理员" in run_command(gateway, member, command)
+    assert gateway._last_call_at == 0
+    with pytest.raises(main.TencentChannelError, match="仅限 AstrBot 管理员"):
+        asyncio.run(
+            gateway._write_once(name, arguments, main.Caller.from_event(member), TOKEN)
+        )
+    gateway._set_cfg("enable_write_tools", False)
+    for command in commands:
+        assert "启用写操作工具" in run_command(gateway, admin, command)
+    gateway._post_json.assert_not_awaited()
+
+    gateway._set_cfg("enable_write_tools", True)
+    for command in commands:
+        result = json.loads(run_command(gateway, admin, command))
+        assert result.get("result", result)["code"] == 0
+    assert [call.args[1]["params"] for call in gateway._post_json.await_args_list] == [
+        {"name": name, "arguments": arguments} for _ in commands
+    ]
 
 
 def test_allowlists_are_exact_and_use_plugin_config(gateway):
@@ -616,7 +682,7 @@ def test_composite_call_keeps_its_caller_and_rechecks_before_write(
             }
         assert params["name"] == "do_comment"
         assert params["arguments"]["feed"]["id"] == "f1"
-        return {"result": {"content": [{"type": "text", "text": "code(0):0"}]}}
+        return ack_response(url, payload, headers)
 
     gateway._post_json.side_effect = transport
     tool = registered.get_func("txcm_do_comment")

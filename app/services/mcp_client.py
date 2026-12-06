@@ -24,15 +24,17 @@ import aiohttp
 from astrbot.api import logger
 
 from ..core.constants import (
+    ADMIN_RAW_ONLY_TOOLS,
     DEFAULT_MCP_ENDPOINT,
     PLUGIN_NAME,
     PLUGIN_VERSION,
     SKILL_UPDATE_CHECK_URL,
     SKILL_VERSION,
 )
-from ..core.errors import TencentChannelError
+from ..core.errors import TencentChannelError, WriteOutcomeUnknown, WriteRejected
 from ..core.permissions import Access, Caller, tool_access
 from ..utils import mcp_protocol
+from .write_common import load_write_json, write_result
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 # 网关对凭证位置的要求与方法相关（实测）：
@@ -69,6 +71,35 @@ def is_rate_limit_payload(parsed: Any) -> bool:
     return any(marker in lower for marker in _RATE_LIMIT_MARKERS)
 
 
+def _authorize_tool(caller: Caller, cfg, name: str, arguments: dict) -> Access:
+    access = tool_access(name, arguments)
+    caller.require(access, cfg)
+    if name in ADMIN_RAW_ONLY_TOOLS or name in (
+        "report_user_guild_read_digest",
+        "push_qq_msg",
+    ):
+        caller.require(Access.ADMIN_ONLY, cfg)
+    return access
+
+
+class _WriteRequest(dict):
+    """只在本地保留调用者，JSON-RPC 请求体只包含字典中的字段。"""
+
+    def __init__(self, caller: Caller, name: str, arguments: dict):
+        super().__init__(
+            jsonrpc="2.0",
+            id=f"astrbot-{time.time_ns()}",
+            method="tools/call",
+            params={"name": name, "arguments": arguments},
+        )
+        self.caller = caller
+
+    def authorize(self, cfg) -> None:
+        _authorize_tool(
+            self.caller, cfg, self["params"]["name"], self["params"]["arguments"]
+        )
+
+
 class McpClientMixin:
     """腾讯频道 MCP 网关的请求、握手、重试与数据缓存。"""
 
@@ -102,11 +133,20 @@ class McpClientMixin:
     ) -> dict[str, Any]:
         session = await self._get_session()
         proxy = str(self._cfg("proxy", "") or "").strip() or None
-        if authorization := (headers or {}).get("Authorization"):
-            token = authorization.removeprefix("Bearer ")
-            self._require_current_account(token)
-        else:
-            token = self._token()
+        authorization = (headers or {}).get("Authorization")
+        token = (
+            authorization.removeprefix("Bearer ") if authorization else self._token()
+        )
+        write = isinstance(payload, _WriteRequest)
+        try:
+            if authorization:
+                self._require_current_account(token)
+            if write:
+                payload.authorize(self._cfg)
+        except TencentChannelError as exc:
+            if write:
+                raise WriteRejected(str(exc)) from None
+            raise
         try:
             started = time.perf_counter()
             logger.debug(
@@ -120,7 +160,15 @@ class McpClientMixin:
                 headers=headers,
                 proxy=proxy,
                 timeout=self._timeout(),
+                **({"allow_redirects": False} if write else {}),
             ) as response:
+                if write and not 200 <= response.status < 300:
+                    if 400 <= response.status < 500 and response.status not in (
+                        408,
+                        499,
+                    ):
+                        raise WriteRejected(f"网关拒绝写入（HTTP {response.status}）。")
+                    raise WriteOutcomeUnknown(f"网关返回 HTTP {response.status}")
                 text = await response.text()
                 logger.debug(
                     f"[txcm] POST {mcp_protocol.redact_token(str(url), token)} -> "
@@ -155,6 +203,8 @@ class McpClientMixin:
                 )
             ) from exc
 
+        if write:
+            return load_write_json(text)
         try:
             data = json.loads(text)
         except json.JSONDecodeError as exc:
@@ -513,6 +563,27 @@ class McpClientMixin:
             )
         return f"腾讯频道 MCP 工具返回错误：{text}"
 
+    async def _write_once(
+        self, name: str, arguments: dict, caller: Caller, token: str
+    ) -> dict:
+        """发送一次写请求，不进入读请求的退避和限流重发逻辑。"""
+        if not token:
+            raise TencentChannelError("未配置腾讯频道账号。")
+        self._require_current_account(token)
+        request = _WriteRequest(caller, name, arguments)
+        request.authorize(self._cfg)
+        try:
+            response = await self._post_json(
+                self._mcp_url(token),
+                request,
+                self._mcp_headers(token, with_authorization=True),
+            )
+            return write_result(response, token, request["id"])
+        except (WriteRejected, WriteOutcomeUnknown):
+            raise
+        except Exception:
+            raise WriteOutcomeUnknown("请求发送后未取得完整、可验证的回执") from None
+
     async def call_mcp_tool(
         self,
         tool_name: str,
@@ -539,13 +610,15 @@ class McpClientMixin:
         if not isinstance(arguments, dict):
             raise TencentChannelError("arguments 必须是 JSON object。")
         arguments = deepcopy(arguments)
-        caller.require(tool_access(normalized, arguments), self._cfg)
+        access = _authorize_tool(caller, self._cfg, normalized, arguments)
         logger.debug(
             f"[txcm] call_mcp_tool: {normalized} args_keys={sorted(arguments)}"
         )
 
         account_token = self._token()
         await self._throttle()
+        if access in (Access.WRITE, Access.HIGH_RISK):
+            return await self._write_once(normalized, arguments, caller, account_token)
 
         try:
             response = await self._mcp_request(
