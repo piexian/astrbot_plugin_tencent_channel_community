@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextvars import ContextVar
 from urllib.parse import parse_qsl, urlsplit
 
 from ..core.errors import TencentChannelError
@@ -80,8 +81,16 @@ SPECS = {
         "读取帖子、评论或某条评论的回复。评论预览后的回复使用该评论的 reply_cursor。",
         {
             "action": _text("读取内容", "detail", "comments", "replies"),
+            "image_index": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "detail 原帖或 replies 当前页指定回复按需读取第几张配图，管理员使用，从1起，返回 image_path 供文件读取工具查看。省略不下载。",
+            },
             "feed_id": _text("帖子 ID"),
             "comment_id": _text("读取回复时必填的评论 ID"),
+            "reply_id": _text(
+                "仅 replies 读取配图时与 image_index 同传，须为当前页回复 ID"
+            ),
             "guild": _GUILD,
             "channel": _CHANNEL,
             "order": _text("评论排序", "default", "oldest", "newest"),
@@ -548,6 +557,64 @@ def _reply_scope(feed, sign, comment):
     }
 
 
+_capture = ContextVar("txcm_reply_capture", default=None)
+
+
+def _pictures(raw):
+    rich = raw.get("richContents")
+    if (
+        isinstance(rich, dict)
+        and isinstance(rich.get("images"), list)
+        and any(isinstance(x, dict) for x in rich["images"])
+    ):
+        return [x for x in rich["images"] if isinstance(x, dict)]
+    found = {}
+
+    def visit(obj, depth=0):
+        if depth > 7:
+            return
+        if isinstance(obj, list):
+            for v in obj[:100]:
+                visit(v, depth + 1)
+        elif isinstance(obj, dict):
+            for k, v in obj.items():
+                if (
+                    k
+                    in (
+                        "picUrl",
+                        "imageUrl",
+                        "imgUrl",
+                        "url",
+                        "originUrl",
+                        "originalUrl",
+                    )
+                    and isinstance(v, str)
+                    and v.startswith("https://channel.qpic.cn/")
+                ):
+                    found.setdefault(v, {"picUrl": v})
+                elif k not in (
+                    "postUser",
+                    "targetUser",
+                    "author",
+                    "avatar",
+                    "icon",
+                    "targetReply",
+                    "quote",
+                    "replyTo",
+                    "face",
+                    "emoji",
+                    "vecReply",
+                ):
+                    visit(v, depth + 1)
+
+    for k, v in raw.items():
+        if k in ("content", "contents", "richText") or any(
+            a in k.lower() for a in ("image", "pic", "img")
+        ):
+            visit({k: v})
+    return list(found.values())
+
+
 def _discussion(raw, key):
     if not isinstance(raw, dict) or not (
         item_id := raw.get("id") or raw.get(key + "Id")
@@ -556,6 +623,9 @@ def _discussion(raw, key):
     item = cd.normalize_comment(raw)
     item[key + "_id"] = str(item_id)
     if key == "reply":
+        cap = _capture.get()
+        if cap is not None and cap[0] == str(item_id):
+            cap[1].append((dict(item), _pictures(raw)))
         item["target_reply_id"] = str(raw.get("targetReplyId") or "")
         target = _object_field(raw, "targetUser")
         item["target_user_id"] = str(target.get("id") or target.get("tinyId") or "")
@@ -603,6 +673,29 @@ async def _read_comments(account, feed, sign, order, pos, size):
 
 async def _comment_page(account, feed, sign, order, pos, size):
     data = await _read_comments(account, feed, sign, order, pos, size)
+    if isinstance(data, dict) and not (data.keys() & {"vecComment", "comments"}):
+        counts = [
+            data[key] for key in ("totalCommentCount", "commentCount") if key in data
+        ]
+        if (
+            counts
+            and all(type(n) in (str, int) and n in (0, "0") for n in counts)
+            and not any(
+                data.get(key)
+                for key in (
+                    "error",
+                    "code",
+                    "ret",
+                    "hasMore",
+                    "attachInfo",
+                    "attchInfo",
+                )
+            )
+            and data.get("isFinish", True) is True
+        ):
+            data = dict(data, vecComment=[])
+        elif not counts:
+            raise TencentChannelError("未返回评论列表或总数，可能暂无评论，无法确认。")
     comments = [
         _comment(account, raw, feed, sign)
         for raw in _rows(data, "vecComment", "comments")
@@ -643,6 +736,14 @@ async def _find_comment(account, feed, sign, comment_id):
 
 async def _feed(plugin, caller, args):
     action, feed = args["action"], _need(args, "feed_id")
+    if "reply_id" in args and (action != "replies" or "image_index" not in args):
+        raise TencentChannelError("reply_id 只用于读取回复配图。")
+    if "image_index" in args and (
+        action not in ("detail", "replies") or not caller.is_admin
+    ):
+        raise TencentChannelError("仅管理员可读取原帖或回复配图。")
+    if action == "replies" and "image_index" in args:
+        _need(args, "reply_id")
     if action != "comments" and "order" in args:
         raise TencentChannelError("只有评论列表支持指定排序。")
     if action != "replies" and args.get("comment_id"):
@@ -652,7 +753,12 @@ async def _feed(plugin, caller, args):
             raise TencentChannelError("帖子详情不接受分页游标。")
         raw = await get_raw_feed(plugin, caller, feed)
         guild, channel = await _route(plugin, caller, args, raw)
-        return page([_feed_item(raw, guild, channel)], total=1)
+        item = _feed_item(raw, guild, channel)
+        if "image_index" in args:
+            from .feed_image import preview
+
+            item["image_path"] = await preview(raw, args["image_index"])
+        return page([item], total=1)
     comment_id = _need(args, "comment_id") if action == "replies" else ""
     account = _AccountPages(plugin, caller)
     raw = (
@@ -711,7 +817,30 @@ async def _feed(plugin, caller, args):
             raise TencentChannelError("上游重复返回同一评论的回复游标。")
         return page(rows, total=_total(header, "totalReplyCount"), next=after)
 
-    result = await _paged(account, replies, args, scope, maximum=50, default=20)
+    rid = args.get("reply_id")
+    matches = []
+    token = _capture.set((rid, matches) if rid else None)
+    try:
+        result = await _paged(account, replies, args, scope, maximum=50, default=20)
+    finally:
+        _capture.reset(token)
+    if rid:
+        if len(matches) != 1:
+            raise TencentChannelError(
+                "当前页未唯一匹配目标回复，请核对回复编号和分页游标。"
+            )
+        target_item, pics = matches[0]
+        if not pics:
+            raise TencentChannelError("未识别到该回复的配图。")
+        from .feed_image import preview
+
+        result["items"] = [
+            {
+                **target_item,
+                "image_path": await preview({"images": pics}, args["image_index"]),
+                "image_count": len(pics),
+            }
+        ]
     return {
         **result,
         "feed_id": feed,
@@ -850,9 +979,9 @@ async def dispatch(plugin, caller, name: str, arguments: dict) -> dict:
         for key in schema["required"]:
             _need(arguments, key)
         for key, value in arguments.items():
-            if key == "limit":
+            if key in ("limit", "image_index"):
                 if type(value) is not int or value < 1:
-                    raise TencentChannelError("limit 必须是正整数。")
+                    raise TencentChannelError(f"{key} 必须是正整数。")
             elif not isinstance(value, str) or (
                 "enum" in fields[key] and value not in fields[key]["enum"]
             ):

@@ -190,6 +190,9 @@ def test_targets_search_all_joined_pages_and_reject_ambiguity(wire):
     }
     with pytest.raises(main.TencentChannelError, match="重复"):
         resolve("同名")
+    assert resolve("id:101") == "101"
+    with pytest.raises(main.TencentChannelError, match="重复"):
+        asyncio.run(targets.resolve_guild_id(wire.plugin, CALLER, "id:999"))
 
 
 def test_target_channel_is_scoped_and_never_picks_first(wire):
@@ -1018,3 +1021,82 @@ def test_account_at_pagination_post(wire, monkeypatch, caplog, pause_at, switch)
     asyncio.run(check())
     for marker in ("offline-test", "second-offline-account"):
         assert marker not in caplog.text
+
+
+def test_empty_comments_with_zero_count(wire):
+    for payload, ok in [
+        ({"totalCommentCount": "0"}, True),
+        ({"commentCount": 0}, True),
+        ({}, False),
+        ({"commentCount": 3}, False),
+        ({"commentCount": 0, "error": "denied"}, False),
+        ({"vecComment": None}, False),
+    ]:
+        wire.routes["get_feed_comments"] = lambda req: payload
+        result = wire.run("txcm_feed", action="comments", feed_id="f1")
+        assert result["ok"] is ok
+        if ok:
+            assert result["items"] == [] and result["total"] == 0
+
+
+def test_reply_image_by_id(wire, monkeypatch):
+    from astrbot_plugin_tencent_channel_community.app.services import feed_image
+
+    url = "https://channel.qpic.cn/test"
+
+    async def stub(raw, index):
+        assert raw["images"] == [{"picUrl": url}] and index == 1
+        return "private-preview"
+
+    monkeypatch.setattr(feed_image, "preview", stub)
+    wire.routes["get_feed_comments"] = lambda req: {
+        "vecComment": [
+            {
+                **comment("c1", "seed"),
+                "vecReply": [{**reply("r1"), "images": [{"picUrl": url}]}],
+                "replyCount": 1,
+            }
+        ]
+    }
+    args = dict(
+        action="replies", feed_id="f1", comment_id="c1", reply_id="r1", image_index=1
+    )
+    admin = main.Caller("admin", "offline:FriendMessage:test", True, True)
+    assert not wire.run("txcm_feed", **args)["ok"]
+    res = wire.run("txcm_feed", caller=admin, **args)
+    assert res["ok"], res
+    assert res["items"][0]["image_path"] == "private-preview"
+    args["reply_id"] = "wrong"
+    assert not wire.run("txcm_feed", caller=admin, **args)["ok"]
+
+
+def test_rich_reply_pictures():
+    img = {
+        "picUrl": "https://channel.qpic.cn/full",
+        "vecImageUrl": [{"url": "https://channel.qpic.cn/thumb"}],
+    }
+    assert reads._pictures({"richContents": {"images": [img]}}) == [img]
+
+
+def test_detail_image_by_index_admin_only(wire, monkeypatch):
+    from astrbot_plugin_tencent_channel_community.app.services import feed_image
+
+    async def stub(raw, index):
+        assert raw["images"][0]["picUrl"].endswith("/a") and index == 1
+        return "/tmp/preview-test.jpg"
+
+    monkeypatch.setattr(feed_image, "preview", stub)
+    wire.routes["get_feed_detail"] = {
+        "feed": {**post("f1"), "images": [{"picUrl": "https://channel.qpic.cn/a"}]}
+    }
+    admin = main.Caller("admin", "offline:FriendMessage:test", True, True)
+    denied = wire.run("txcm_feed", action="detail", feed_id="f1", image_index=1)
+    assert not denied["ok"]
+    ok = wire.run(
+        "txcm_feed", caller=admin, action="detail", feed_id="f1", image_index=1
+    )
+    assert ok["ok"] and ok["items"][0]["image_path"] == "/tmp/preview-test.jpg"
+    bad = wire.run(
+        "txcm_feed", caller=admin, action="detail", feed_id="f1", image_index=0
+    )
+    assert not bad["ok"]

@@ -144,6 +144,8 @@ async def resolve_guild_id(
             return _unique(matches, ref, "频道")
         if len(seen) >= 100:
             raise TencentChannelError("频道列表未查完，无法确定引用是否唯一。")
+    if kind == "id" and matches == {ref}:
+        return ref
     raise TencentChannelError("频道列表重复返回相同游标，无法确认目标。")
 
 
